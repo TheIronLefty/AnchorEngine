@@ -1,0 +1,299 @@
+#include "Renderer.h"
+
+#include "imgui.h"
+#include "imgui_impl_win32.h"
+
+#include <commdlg.h>
+
+#include <cfloat>
+#include <cstdlib>
+#include <filesystem>
+
+#pragma comment(lib, "comdlg32.lib")
+
+// Declared in imgui_impl_win32.cpp (intentionally hidden behind #if 0 in the header).
+extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
+
+using namespace DirectX;
+
+namespace
+{
+Renderer g_renderer;
+bool     g_ready  = false;
+bool     g_failed = false;
+
+// ---- Camera ------------------------------------------------------------------------------------
+struct Camera
+{
+    XMFLOAT3 pos   = { 0.0f, 3.0f, -11.0f };
+    float    yaw   = 0.0f;
+    float    pitch = -0.15f;
+
+    XMVECTOR Forward() const
+    {
+        return XMVectorSet(cosf(pitch) * sinf(yaw), sinf(pitch), cosf(pitch) * cosf(yaw), 0);
+    }
+} g_cam;
+
+bool  g_looking   = false;
+POINT g_lastMouse = {};
+
+// ---- Scene / UI state --------------------------------------------------------------------------
+bool        g_openRequested = false; // set by UI, handled outside the ImGui frame
+bool        g_demoRequested = false;
+std::string g_sceneName     = "Demo scene";
+std::string g_status;                 // last error shown in the UI
+size_t      g_triangles = 0, g_draws = 0;
+
+float g_frameMs[120] = {};
+int   g_frameOffset  = 0;
+
+std::string Utf8(const std::wstring& w)
+{
+    if (w.empty()) return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    std::string s(n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), s.data(), n, nullptr, nullptr);
+    return s;
+}
+
+// Demo scene, or ground plane + the given OBJ at the origin.
+void ApplyScene(const MeshData* obj, const std::string& name)
+{
+    ModelData md = procedural::MakeDemoScene();
+    if (obj) {
+        md.nodes.erase(md.nodes.begin() + 1, md.nodes.end()); // keep only the ground plane
+        md.meshes.push_back(*obj);
+        procedural::AddNode(md, (int)md.meshes.size() - 1, 1, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+    }
+    g_triangles = 0;
+    for (const NodeData& n : md.nodes) g_triangles += md.meshes[n.mesh].indices.size() / 3;
+    g_draws = md.nodes.size();
+
+    g_renderer.LoadModel(md); // exceptions here are fatal (handled in wWinMain)
+    g_sceneName = name;
+}
+
+bool LoadObjScene(const std::filesystem::path& path)
+{
+    MeshData mesh;
+    try {
+        if (!procedural::LoadObj(path, mesh)) {
+            g_status = "Could not read '" + Utf8(path.filename().wstring()) + "' (empty or invalid OBJ).";
+            return false;
+        }
+    } catch (const std::exception&) {
+        g_status = "Failed to parse '" + Utf8(path.filename().wstring()) + "'.";
+        return false;
+    }
+    ApplyScene(&mesh, Utf8(path.filename().wstring()));
+    g_status.clear();
+    return true;
+}
+
+bool PickObjFile(HWND owner, std::wstring& out)
+{
+    wchar_t buf[MAX_PATH] = {};
+    OPENFILENAMEW ofn     = { sizeof(ofn) };
+    ofn.hwndOwner         = owner;
+    ofn.lpstrFilter       = L"Wavefront OBJ (*.obj)\0*.obj\0All files (*.*)\0*.*\0\0";
+    ofn.lpstrFile         = buf;
+    ofn.nMaxFile          = MAX_PATH;
+    ofn.lpstrTitle        = L"Open OBJ";
+    ofn.Flags             = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetOpenFileNameW(&ofn)) return false;
+    out = buf;
+    return true;
+}
+
+void DrawUI()
+{
+    ImGuiIO& io = ImGui::GetIO();
+    ImGui::SetNextWindowPos(ImVec2(10, 10), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowBgAlpha(0.85f);
+    if (ImGui::Begin("Renderer", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
+        const float fps = io.Framerate > 0.0f ? io.Framerate : 0.0f;
+        ImGui::Text("%.1f FPS", fps);
+        ImGui::Text("%.2f ms / frame", fps > 0.0f ? 1000.0f / fps : 0.0f);
+        ImGui::PlotLines("##frametime", g_frameMs, IM_ARRAYSIZE(g_frameMs), g_frameOffset, nullptr, 0.0f, FLT_MAX,
+                         ImVec2(240.0f * io.FontGlobalScale, 48.0f * io.FontGlobalScale));
+
+        bool vsync = g_renderer.GetVSync();
+        if (ImGui::Checkbox("VSync (F2)", &vsync)) g_renderer.SetVSync(vsync);
+        if (!vsync && !g_renderer.TearingSupported())
+            ImGui::TextDisabled("Tearing unsupported - may stay capped");
+
+        ImGui::Separator();
+        if (ImGui::Button("Open OBJ...")) g_openRequested = true;
+        ImGui::SameLine();
+        if (ImGui::Button("Demo scene")) g_demoRequested = true;
+
+        ImGui::Text("Scene: %s", g_sceneName.c_str());
+        ImGui::Text("%zu triangles, %zu draws", g_triangles, g_draws);
+        if (!g_status.empty()) {
+            ImGui::PushTextWrapPos(ImGui::GetFontSize() * 18.0f);
+            ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.4f, 1.0f), "%s", g_status.c_str());
+            ImGui::PopTextWrapPos();
+        }
+
+        ImGui::Separator();
+        ImGui::TextDisabled("WASD/QE move, RMB look, Shift fast");
+    }
+    ImGui::End();
+}
+
+// ---- Win32 -------------------------------------------------------------------------------------
+void Fail(const char* msg)
+{
+    g_failed = true;
+    MessageBoxA(nullptr, msg, "BindlessForward", MB_OK | MB_ICONERROR);
+    PostQuitMessage(1);
+}
+
+LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (g_ready && ImGui_ImplWin32_WndProcHandler(hwnd, msg, wp, lp)) return true;
+
+    switch (msg) {
+    case WM_SIZE:
+        if (g_ready && wp != SIZE_MINIMIZED) {
+            try { g_renderer.Resize(LOWORD(lp), HIWORD(lp)); }
+            catch (const std::exception& e) { Fail(e.what()); }
+        }
+        return 0;
+    case WM_KEYDOWN:
+        if (wp == VK_ESCAPE) PostQuitMessage(0);
+        if (wp == VK_F2 && g_ready && !(lp & (1 << 30))) // F2 toggles vsync (ignore key repeat)
+            g_renderer.SetVSync(!g_renderer.GetVSync());
+        return 0;
+    case WM_RBUTTONDOWN:
+        if (g_ready && ImGui::GetIO().WantCaptureMouse) return 0; // click landed on the UI
+        g_looking   = true;
+        g_lastMouse = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        SetCapture(hwnd);
+        return 0;
+    case WM_RBUTTONUP:
+        g_looking = false;
+        ReleaseCapture();
+        return 0;
+    case WM_MOUSEMOVE:
+        if (g_looking) {
+            const POINT p = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+            g_cam.yaw += float(p.x - g_lastMouse.x) * 0.0025f;
+            g_cam.pitch -= float(p.y - g_lastMouse.y) * 0.0025f;
+            g_cam.pitch = std::max(-1.55f, std::min(1.55f, g_cam.pitch));
+            g_lastMouse = p;
+        }
+        return 0;
+    case WM_DESTROY:
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+void UpdateCamera(float dt)
+{
+    const XMVECTOR fwd   = g_cam.Forward();
+    const XMVECTOR up    = XMVectorSet(0, 1, 0, 0);
+    const XMVECTOR right = XMVector3Normalize(XMVector3Cross(up, fwd)); // left-handed
+    float speed = 6.0f * dt;
+    if (GetAsyncKeyState(VK_SHIFT) & 0x8000) speed *= 4.0f;
+
+    XMVECTOR p = XMLoadFloat3(&g_cam.pos);
+    if (GetAsyncKeyState('W') & 0x8000) p += fwd * speed;
+    if (GetAsyncKeyState('S') & 0x8000) p -= fwd * speed;
+    if (GetAsyncKeyState('D') & 0x8000) p += right * speed;
+    if (GetAsyncKeyState('A') & 0x8000) p -= right * speed;
+    if (GetAsyncKeyState('E') & 0x8000) p += up * speed;
+    if (GetAsyncKeyState('Q') & 0x8000) p -= up * speed;
+    XMStoreFloat3(&g_cam.pos, p);
+}
+} // namespace
+
+int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow)
+{
+    try {
+        ImGui_ImplWin32_EnableDpiAwareness(); // crisp UI on high-DPI displays; must precede window creation
+
+        WNDCLASSEXW wc = { sizeof(wc) };
+        wc.style         = CS_HREDRAW | CS_VREDRAW;
+        wc.lpfnWndProc   = WndProc;
+        wc.hInstance     = hInst;
+        wc.hCursor       = LoadCursorW(nullptr, IDC_ARROW);
+        wc.lpszClassName = L"BindlessForwardWnd";
+        RegisterClassExW(&wc);
+
+        RECT rc = { 0, 0, 1280, 720 };
+        AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW, FALSE);
+        HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"Bindless DX12 Forward Renderer", WS_OVERLAPPEDWINDOW,
+                                    CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left, rc.bottom - rc.top,
+                                    nullptr, nullptr, hInst, nullptr);
+        if (!hwnd) throw std::runtime_error("CreateWindow failed");
+        ShowWindow(hwnd, nShow);
+
+        RECT client;
+        GetClientRect(hwnd, &client);
+        g_renderer.Init(hwnd, client.right - client.left, client.bottom - client.top);
+        g_renderer.InitImGui(hwnd);
+
+        // Optional: BindlessForward.exe model.obj
+        if (__argc > 1) {
+            if (!LoadObjScene(std::filesystem::path(__wargv[1]))) ApplyScene(nullptr, "Demo scene");
+        } else {
+            ApplyScene(nullptr, "Demo scene");
+        }
+        g_ready = true;
+
+        LARGE_INTEGER freq, prev;
+        QueryPerformanceFrequency(&freq);
+        QueryPerformanceCounter(&prev);
+
+        MSG msg = {};
+        while (msg.message != WM_QUIT) {
+            if (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+                continue;
+            }
+            if (g_failed) break;
+
+            LARGE_INTEGER now;
+            QueryPerformanceCounter(&now);
+            float dt = float(double(now.QuadPart - prev.QuadPart) / double(freq.QuadPart));
+            prev = now;
+            dt = std::min(dt, 0.1f); // don't fly across the map after a stall
+
+            if (!IsIconic(hwnd)) {
+                g_frameMs[g_frameOffset] = dt * 1000.0f;
+                g_frameOffset            = (g_frameOffset + 1) % IM_ARRAYSIZE(g_frameMs);
+
+                if (GetForegroundWindow() == hwnd && !ImGui::GetIO().WantCaptureKeyboard) UpdateCamera(dt);
+
+                g_renderer.BeginUI();
+                DrawUI();
+                const XMVECTOR eye = XMLoadFloat3(&g_cam.pos);
+                g_renderer.Render(XMMatrixLookToLH(eye, g_cam.Forward(), XMVectorSet(0, 1, 0, 0)), g_cam.pos);
+            } else {
+                Sleep(50);
+            }
+
+            // UI requests are handled here, outside the ImGui frame and with the command list closed.
+            if (g_demoRequested) {
+                g_demoRequested = false;
+                g_status.clear();
+                ApplyScene(nullptr, "Demo scene");
+            }
+            if (g_openRequested) {
+                g_openRequested = false;
+                std::wstring path;
+                if (PickObjFile(hwnd, path)) LoadObjScene(path);
+                QueryPerformanceCounter(&prev); // ignore the time spent in the dialog
+            }
+        }
+        return (int)msg.wParam;
+    } catch (const std::exception& e) {
+        MessageBoxA(nullptr, e.what(), "BindlessForward - fatal error", MB_OK | MB_ICONERROR);
+        return 1;
+    }
+}

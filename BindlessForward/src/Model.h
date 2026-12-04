@@ -2,10 +2,12 @@
 // CPU-side model description + procedural content + a tiny OBJ loader.
 // No external dependencies; the renderer turns this into bindless GPU resources.
 #include <DirectXMath.h>
+#include <meshoptimizer.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -14,12 +16,100 @@
 #include <unordered_map>
 #include <vector>
 
-struct Vertex // 32 bytes - must match the byte offsets used in Forward.hlsl
+namespace vertex_packing
 {
-    DirectX::XMFLOAT3 pos;
-    DirectX::XMFLOAT3 normal;
-    DirectX::XMFLOAT2 uv;
+// Signed 10-bit normalized component. The upper two bits of the packed
+// normal word are unused (zero).
+inline uint32_t PackSnorm10(float value) noexcept
+{
+    const float clamped = std::max(-1.0f, std::min(value, 1.0f));
+    const int32_t signedValue = static_cast<int32_t>(std::lround(clamped * 511.0f));
+    return static_cast<uint32_t>(signedValue) & 0x3FFu;
+}
+
+inline uint32_t PackNormal(const DirectX::XMFLOAT3& normal) noexcept
+{
+    return PackSnorm10(normal.x)
+        | (PackSnorm10(normal.y) << 10)
+        | (PackSnorm10(normal.z) << 20);
+}
+
+// IEEE-754 binary32 to binary16, round-to-nearest-even.
+inline uint16_t FloatToHalf(float value) noexcept
+{
+    uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+
+    const uint32_t sign = (bits >> 16) & 0x8000u;
+    const uint32_t exponent = (bits >> 23) & 0xFFu;
+    const uint32_t mantissa = bits & 0x7FFFFFu;
+
+    if (exponent == 0xFFu) {
+        if (mantissa == 0)
+            return static_cast<uint16_t>(sign | 0x7C00u); // infinity
+        const uint32_t payload = std::max(1u, mantissa >> 13);
+        return static_cast<uint16_t>(sign | 0x7C00u | payload); // NaN
+    }
+
+    int32_t halfExponent = static_cast<int32_t>(exponent) - 127 + 15;
+    if (halfExponent >= 31)
+        return static_cast<uint16_t>(sign | 0x7C00u); // overflow to infinity
+
+    if (halfExponent <= 0) {
+        if (halfExponent < -10)
+            return static_cast<uint16_t>(sign); // too small even for a half subnormal
+
+        const uint32_t significand = mantissa | 0x800000u;
+        const uint32_t shift = static_cast<uint32_t>(14 - halfExponent);
+        uint32_t halfMantissa = significand >> shift;
+        const uint32_t remainderMask = (1u << shift) - 1u;
+        const uint32_t remainder = significand & remainderMask;
+        const uint32_t halfway = 1u << (shift - 1u);
+        if (remainder > halfway || (remainder == halfway && (halfMantissa & 1u)))
+            ++halfMantissa;
+        return static_cast<uint16_t>(sign | halfMantissa);
+    }
+
+    uint32_t halfMantissa = mantissa >> 13;
+    const uint32_t remainder = mantissa & 0x1FFFu;
+    if (remainder > 0x1000u || (remainder == 0x1000u && (halfMantissa & 1u))) {
+        ++halfMantissa;
+        if (halfMantissa == 0x400u) {
+            halfMantissa = 0;
+            ++halfExponent;
+            if (halfExponent >= 31)
+                return static_cast<uint16_t>(sign | 0x7C00u);
+        }
+    }
+
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(halfExponent) << 10) | halfMantissa);
+}
+
+inline uint32_t PackHalf2(const DirectX::XMFLOAT2& uv) noexcept
+{
+    return static_cast<uint32_t>(FloatToHalf(uv.x))
+        | (static_cast<uint32_t>(FloatToHalf(uv.y)) << 16);
+}
+} // namespace vertex_packing
+
+struct Vertex // 20 bytes: float3 position, packed snorm10 normal, packed half2 UV
+{
+    DirectX::XMFLOAT3 pos{};
+    uint32_t packedNormal = 0;
+    uint32_t packedUV = 0;
+
+    Vertex() = default;
+    Vertex(const DirectX::XMFLOAT3& position, const DirectX::XMFLOAT3& normal, const DirectX::XMFLOAT2& uv) noexcept
+        : pos(position), packedNormal(vertex_packing::PackNormal(normal)), packedUV(vertex_packing::PackHalf2(uv))
+    {
+    }
+
+    void SetNormal(const DirectX::XMFLOAT3& normal) noexcept
+    {
+        packedNormal = vertex_packing::PackNormal(normal);
+    }
 };
+static_assert(sizeof(Vertex) == 20, "Packed Vertex must be exactly 20 bytes");
 
 struct MeshData
 {
@@ -227,10 +317,9 @@ inline bool LoadObj(const std::filesystem::path& path, MeshData& out)
                     }
                     const int pi = fix(idx[0], P.size()), ti = fix(idx[1], T.size()), ni = fix(idx[2], N.size());
                     if (pi < 0) return false;
-                    Vertex v{};
-                    v.pos    = P[pi];
-                    v.uv     = ti >= 0 ? T[ti] : XMFLOAT2{ 0, 0 };
-                    v.normal = ni >= 0 ? N[ni] : XMFLOAT3{ 0, 0, 0 };
+                    const XMFLOAT2 uv = ti >= 0 ? T[ti] : XMFLOAT2{ 0, 0 };
+                    const XMFLOAT3 normal = ni >= 0 ? N[ni] : XMFLOAT3{ 0, 0, 0 };
+                    Vertex v(P[pi], normal, uv);
                     it = cache.emplace(tok, (uint32_t)out.vertices.size()).first;
                     out.vertices.push_back(v);
                 }
@@ -242,19 +331,31 @@ inline bool LoadObj(const std::filesystem::path& path, MeshData& out)
     }
     if (out.vertices.empty() || out.indices.empty()) return false;
 
-    // Smooth normals if the file had none.
+    // Smooth normals if the file had none. Accumulate in float precision and
+    // quantize once after normalization; never accumulate into packed values.
     if (N.empty()) {
+        std::vector<XMFLOAT3> normalAccum(out.vertices.size(), XMFLOAT3{ 0, 0, 0 });
         for (size_t i = 0; i + 2 < out.indices.size(); i += 3) {
-            Vertex& a = out.vertices[out.indices[i]];
-            Vertex& b = out.vertices[out.indices[i + 1]];
-            Vertex& c = out.vertices[out.indices[i + 2]];
-            XMVECTOR fn = XMVector3Cross(XMLoadFloat3(&b.pos) - XMLoadFloat3(&a.pos), XMLoadFloat3(&c.pos) - XMLoadFloat3(&a.pos));
-            for (Vertex* v : { &a, &b, &c }) {
-                XMFLOAT3 cur = v->normal;
-                XMStoreFloat3(&v->normal, XMLoadFloat3(&cur) + fn);
+            const uint32_t ia = out.indices[i];
+            const uint32_t ib = out.indices[i + 1];
+            const uint32_t ic = out.indices[i + 2];
+            const XMFLOAT3& a = out.vertices[ia].pos;
+            const XMFLOAT3& b = out.vertices[ib].pos;
+            const XMFLOAT3& c = out.vertices[ic].pos;
+            const XMVECTOR faceNormal = XMVector3Cross(XMLoadFloat3(&b) - XMLoadFloat3(&a), XMLoadFloat3(&c) - XMLoadFloat3(&a));
+            XMFLOAT3 fn;
+            XMStoreFloat3(&fn, faceNormal);
+            for (uint32_t index : { ia, ib, ic }) {
+                normalAccum[index].x += fn.x;
+                normalAccum[index].y += fn.y;
+                normalAccum[index].z += fn.z;
             }
         }
-        for (Vertex& v : out.vertices) XMStoreFloat3(&v.normal, XMVector3Normalize(XMLoadFloat3(&v.normal)));
+        for (size_t i = 0; i < out.vertices.size(); ++i) {
+            XMFLOAT3 normal;
+            XMStoreFloat3(&normal, XMVector3Normalize(XMLoadFloat3(&normalAccum[i])));
+            out.vertices[i].SetNormal(normal);
+        }
     }
 
     // Normalise placement/size.
@@ -266,6 +367,27 @@ inline bool LoadObj(const std::filesystem::path& path, MeshData& out)
     const float h = std::max(mx.y - mn.y, 1e-6f), s = 2.0f / h;
     const float cx = 0.5f * (mn.x + mx.x), cz = 0.5f * (mn.z + mx.z);
     for (Vertex& v : out.vertices) v.pos = { (v.pos.x - cx) * s, (v.pos.y - mn.y) * s, (v.pos.z - cz) * s };
+
+    // Optimize triangle order first for the post-transform vertex cache, then
+    // reorder the interleaved vertex buffer for linear vertex-fetch locality.
+    // meshopt_optimizeVertexFetch also remaps the index buffer to the new order.
+    // Run this once after all vertex attributes and final positions are ready.
+    if (out.indices.size() >= 3 && (out.indices.size() % 3) == 0 && !out.vertices.empty()) {
+        meshopt_optimizeVertexCache(
+            out.indices.data(), out.indices.data(), out.indices.size(), out.vertices.size());
+
+        const size_t optimizedVertexCount = meshopt_optimizeVertexFetch(
+            out.vertices.data(),
+            out.indices.data(),
+            out.indices.size(),
+            out.vertices.data(),
+            out.vertices.size(),
+            sizeof(Vertex));
+
+        // Unreferenced vertices are removed by the fetch optimizer.
+        out.vertices.resize(optimizedVertexCount);
+    }
+
     return true;
 }
 } // namespace procedural

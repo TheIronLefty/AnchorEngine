@@ -28,7 +28,7 @@ struct GpuMaterial // matches struct Material in Forward.hlsl
     float    pad[2];
 };
 static_assert(sizeof(GpuMaterial) == 32, "GpuMaterial layout");
-static_assert(sizeof(Vertex) == 32, "Vertex layout");
+static_assert(sizeof(Vertex) == 20, "Vertex layout");
 static_assert(sizeof(FrameConstants) <= 256, "Frame CB must fit in 256 bytes");
 
 constexpr UINT kCbSize = 256;

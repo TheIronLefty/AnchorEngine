@@ -46,19 +46,33 @@ struct VSOut
     float2 uv       : TEXCOORD2;
 };
 
-static const uint kVertexStride = 32; // float3 pos, float3 normal, float2 uv
+static const uint kVertexStride = 20; // float3 pos, packed snorm10 normal, packed half2 uv
+
+float DecodeSnorm10(uint bits)
+{
+    // Sign-extend a 10-bit two's-complement value, then convert SNORM to float.
+    int signedValue = (int)(bits << 22) >> 22;
+    return max((float)signedValue * (1.0f / 511.0f), -1.0f);
+}
 
 VSOut VSMain(uint vid : SV_VertexID)
 {
-    // SV_VertexID is the (already fetched) index value. Vertex = 32 bytes, fetched as two aligned 16-byte loads.
+    // 20-byte vertex: 12-byte position, 4-byte snorm10 normal, 4-byte half2 UV.
+    // The first load returns position.xyz + packed normal; the second returns UV.
     uint base = vid * kVertexStride;
 
     ByteAddressBuffer vb = gBuffers[gDraw.vbIndex];
-    uint4 a = vb.Load4(base);      // pos.xyz, normal.x
-    uint4 b = vb.Load4(base + 16); // normal.yz, uv.xy
-    float3 pos    = asfloat(a.xyz);
-    float3 normal = float3(asfloat(a.w), asfloat(b.x), asfloat(b.y));
-    float2 uv     = asfloat(b.zw);
+    uint4 a = vb.Load4(base);
+    uint packedUV = vb.Load(base + 16);
+
+    float3 pos = asfloat(a.xyz);
+    float3 normal = float3(
+        DecodeSnorm10(a.w & 0x3FFu),
+        DecodeSnorm10((a.w >> 10) & 0x3FFu),
+        DecodeSnorm10((a.w >> 20) & 0x3FFu));
+    float2 uv = float2(
+        f16tof32(packedUV & 0xFFFFu),
+        f16tof32(packedUV >> 16));
 
     float4 wp = mul(float4(pos, 1.0), gDraw.world);
 

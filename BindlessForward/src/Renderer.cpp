@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <utility>
 
 using namespace DirectX;
 
@@ -16,18 +17,29 @@ struct FrameConstants // matches cbuffer Frame in Forward.hlsl
 {
     XMFLOAT4X4 viewProj;
     XMFLOAT3   camPos;     float pad0;
-    XMFLOAT3   lightDir;   float pad1;
+    XMFLOAT3   lightDir;   float lightIntensity;
     XMFLOAT3   lightColor; float ambient;
 };
 
-struct GpuMaterial // matches struct Material in Forward.hlsl
+struct GpuMaterial // matches struct Material in Forward.hlsl (80 bytes)
 {
-    XMFLOAT4 baseColor;
-    uint32_t albedoSlot;
-    float    shininess;
-    float    pad[2];
+    XMFLOAT4  baseColorFactor;
+    XMFLOAT3  emissiveFactor; float metallicFactor;
+    float     roughnessFactor, normalScale, occlusionStrength, alphaCutoff;
+    uint32_t  baseColorTexture, metallicRoughnessTexture, normalTexture, emissiveTexture;
+    uint32_t  occlusionTexture, alphaMode, pad0, pad1;
 };
-static_assert(sizeof(GpuMaterial) == 32, "GpuMaterial layout");
+static_assert(sizeof(GpuMaterial) == 80, "GpuMaterial layout");
+
+float SrgbToLinear(float value)
+{
+    return value <= 0.04045f ? value / 12.92f : std::pow((value + 0.055f) / 1.055f, 2.4f);
+}
+float LinearToSrgb(float value)
+{
+    value = std::max(0.0f, value);
+    return value <= 0.0031308f ? value * 12.92f : 1.055f * std::pow(value, 1.0f / 2.4f) - 0.055f;
+}
 static_assert(sizeof(Vertex) == 20, "Vertex layout");
 static_assert(sizeof(FrameConstants) <= 256, "Frame CB must fit in 256 bytes");
 
@@ -69,6 +81,24 @@ Renderer::~Renderer()
         ImGui::DestroyContext();
     }
     if (fenceEvent_) CloseHandle(fenceEvent_);
+}
+
+void Renderer::SetDirectionalLight(const DirectionalLightSettings& settings)
+{
+    auto finiteOr = [](float value, float fallback) {
+        return std::isfinite(value) ? value : fallback;
+    };
+
+    directionalLight_.azimuthDegrees = finiteOr(settings.azimuthDegrees, 127.9f);
+    directionalLight_.elevationDegrees = std::max(-90.0f, std::min(90.0f,
+        finiteOr(settings.elevationDegrees, 60.3f)));
+    directionalLight_.intensity = std::max(0.0f, std::min(10000.0f,
+        finiteOr(settings.intensity, 1.0f)));
+    directionalLight_.color = {
+        std::max(0.0f, std::min(1.0f, finiteOr(settings.color.x, 1.0f))),
+        std::max(0.0f, std::min(1.0f, finiteOr(settings.color.y, 0.96f))),
+        std::max(0.0f, std::min(1.0f, finiteOr(settings.color.z, 0.88f)))
+    };
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -228,7 +258,7 @@ void Renderer::WaitIdle()
 void Renderer::CreatePipeline()
 {
     // Root signature (5 params, 26 DWORDs):
-    //  0: 20 root constants  b0         per-draw: world matrix + {vb, ib, material} indices
+    //  0: 20 root constants  b0         per-draw: world matrix + {geometry page, byte offset, material}
     //  1: root CBV           b1         per-frame
     //  2: root SRV           t0,space0  material StructuredBuffer
     //  3: table              t0,space1  Texture2D  gTextures[kMaxTextures]
@@ -308,6 +338,20 @@ void Renderer::CreatePipeline()
     d.DSVFormat              = DXGI_FORMAT_D32_FLOAT;
     d.SampleDesc.Count       = 1;
     CHECK(dev_->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pso_)));
+
+    // glTF alphaMode=BLEND: conventional source-over blending. Keep depth
+    // testing enabled, but do not write transparent surfaces into the depth buffer.
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC blend = d;
+    D3D12_RENDER_TARGET_BLEND_DESC& blendRT = blend.BlendState.RenderTarget[0];
+    blendRT.BlendEnable           = TRUE;
+    blendRT.SrcBlend              = D3D12_BLEND_SRC_ALPHA;
+    blendRT.DestBlend             = D3D12_BLEND_INV_SRC_ALPHA;
+    blendRT.BlendOp               = D3D12_BLEND_OP_ADD;
+    blendRT.SrcBlendAlpha         = D3D12_BLEND_ONE;
+    blendRT.DestBlendAlpha        = D3D12_BLEND_INV_SRC_ALPHA;
+    blendRT.BlendOpAlpha          = D3D12_BLEND_OP_ADD;
+    blend.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+    CHECK(dev_->CreateGraphicsPipelineState(&blend, IID_PPV_ARGS(&psoBlend_)));
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -342,28 +386,12 @@ ComPtr<ID3D12Resource> Renderer::CreateDefaultBuffer(const void* data, UINT64 by
     return buf;
 }
 
-UINT Renderer::CreateRawBuffer(const void* data, UINT64 bytes, Uploads& uploads)
-{
-    if (bufCount_ >= kMaxBuffers) throw std::runtime_error("Out of bindless buffer slots.");
-    ComPtr<ID3D12Resource> buf = CreateDefaultBuffer(data, bytes, uploads);
-
-    D3D12_SHADER_RESOURCE_VIEW_DESC s = {};
-    s.Format                  = DXGI_FORMAT_R32_TYPELESS;
-    s.ViewDimension           = D3D12_SRV_DIMENSION_BUFFER;
-    s.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    s.Buffer.NumElements      = UINT(bytes / 4);
-    s.Buffer.Flags            = D3D12_BUFFER_SRV_FLAG_RAW;
-    const UINT local = bufCount_++;
-    dev_->CreateShaderResourceView(buf.Get(), &s, SrvCpu(kMaxTextures + local));
-    resources_.push_back(buf);
-    return local; // index into gBuffers[]
-}
-
 UINT Renderer::CreateTexture(const TextureData& t, Uploads& uploads)
 {
     if (texCount_ >= kMaxTextures) throw std::runtime_error("Out of bindless texture slots.");
 
-    // CPU box-filter mip chain (done in gamma space for brevity).
+    // Build mip levels on the CPU. Color textures are averaged in linear light;
+    // normal/metallic-roughness/occlusion textures remain in linear data space.
     std::vector<std::vector<uint32_t>> mips;
     std::vector<UINT> mw, mh;
     mips.push_back(t.pixels);
@@ -374,19 +402,31 @@ UINT Renderer::CreateTexture(const TextureData& t, Uploads& uploads)
         const UINT nw = std::max(1u, pw / 2), nh = std::max(1u, ph / 2);
         std::vector<uint32_t> next(size_t(nw) * nh);
         const std::vector<uint32_t>& src = mips.back();
-        for (UINT y = 0; y < nh; ++y)
+        for (UINT y = 0; y < nh; ++y) {
             for (UINT x = 0; x < nw; ++x) {
-                uint32_t acc[4] = { 0, 0, 0, 0 };
-                for (UINT dy = 0; dy < 2; ++dy)
+                float acc[4] = { 0, 0, 0, 0 };
+                for (UINT dy = 0; dy < 2; ++dy) {
                     for (UINT dx = 0; dx < 2; ++dx) {
-                        const UINT sx = std::min(x * 2 + dx, pw - 1), sy = std::min(y * 2 + dy, ph - 1);
+                        const UINT sx = std::min(x * 2 + dx, pw - 1);
+                        const UINT sy = std::min(y * 2 + dy, ph - 1);
                         const uint32_t px = src[size_t(sy) * pw + sx];
-                        for (int c = 0; c < 4; ++c) acc[c] += (px >> (8 * c)) & 0xFF;
+                        for (int c = 0; c < 4; ++c) {
+                            float value = float((px >> (8 * c)) & 0xFFu) * (1.0f / 255.0f);
+                            if (t.srgb && c < 3) value = SrgbToLinear(value);
+                            acc[c] += value;
+                        }
                     }
-                uint32_t out = 0;
-                for (int c = 0; c < 4; ++c) out |= ((acc[c] + 2) / 4) << (8 * c);
-                next[size_t(y) * nw + x] = out;
+                }
+                uint32_t packed = 0;
+                for (int c = 0; c < 4; ++c) {
+                    float value = acc[c] * 0.25f;
+                    if (t.srgb && c < 3) value = LinearToSrgb(value);
+                    const uint32_t byteValue = (uint32_t)std::lround(std::max(0.0f, std::min(value, 1.0f)) * 255.0f);
+                    packed |= byteValue << (8 * c);
+                }
+                next[size_t(y) * nw + x] = packed;
             }
+        }
         mips.push_back(std::move(next));
         mw.push_back(nw);
         mh.push_back(nh);
@@ -394,7 +434,8 @@ UINT Renderer::CreateTexture(const TextureData& t, Uploads& uploads)
     const UINT nm = (UINT)mips.size();
 
     ComPtr<ID3D12Resource> tex;
-    D3D12_RESOURCE_DESC   td = Tex2DDesc(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, t.width, t.height, (UINT16)nm);
+    const DXGI_FORMAT textureFormat = t.srgb ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM;
+    D3D12_RESOURCE_DESC   td = Tex2DDesc(textureFormat, t.width, t.height, (UINT16)nm);
     D3D12_HEAP_PROPERTIES hp = HeapProps(D3D12_HEAP_TYPE_DEFAULT);
     CHECK(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&tex)));
 
@@ -426,7 +467,7 @@ UINT Renderer::CreateTexture(const TextureData& t, Uploads& uploads)
     cmd_->ResourceBarrier(1, &b);
 
     D3D12_SHADER_RESOURCE_VIEW_DESC s = {};
-    s.Format                  = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    s.Format                  = textureFormat;
     s.ViewDimension           = D3D12_SRV_DIMENSION_TEXTURE2D;
     s.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     s.Texture2D.MipLevels     = nm;
@@ -457,30 +498,153 @@ void Renderer::LoadModel(const ModelData& m)
 
     Uploads uploads;
 
-    // Slot 0: 1x1 white, so untextured materials can sample unconditionally.
+    // Slot 0 is white for color/data maps. Slot 1 is a neutral tangent-space normal.
     TextureData white;
     white.width = white.height = 1;
     white.pixels = { 0xFFFFFFFFu };
-    CreateTexture(white, uploads);
+    white.srgb = true;
+    const UINT whiteSlot = CreateTexture(white, uploads);
+
+    TextureData flatNormal;
+    flatNormal.width = flatNormal.height = 1;
+    flatNormal.pixels = { 0xFFFF8080u }; // RGBA = (128, 128, 255, 255)
+    flatNormal.srgb = false;
+    const UINT flatNormalSlot = CreateTexture(flatNormal, uploads);
 
     std::vector<UINT> texSlots;
+    texSlots.reserve(m.textures.size());
     for (const TextureData& t : m.textures) texSlots.push_back(CreateTexture(t, uploads));
 
+    auto textureSlot = [&](int index, UINT fallback) -> UINT {
+        if (index < 0) return fallback;
+        if (static_cast<size_t>(index) >= texSlots.size())
+            throw std::runtime_error("Material references an invalid texture index.");
+        return texSlots[static_cast<size_t>(index)];
+    };
+
     std::vector<GpuMaterial> mats;
-    for (const MaterialData& md : m.materials) {
+    const size_t materialCount = std::max<size_t>(1, m.materials.size());
+    mats.reserve(materialCount);
+    for (size_t i = 0; i < materialCount; ++i) {
+        const MaterialData md = i < m.materials.size() ? m.materials[i] : MaterialData{};
         GpuMaterial g = {};
-        g.baseColor  = md.baseColor;
-        g.albedoSlot = md.texture >= 0 ? texSlots[md.texture] : 0;
-        g.shininess  = md.shininess;
+        g.baseColorFactor = md.baseColorFactor;
+        g.emissiveFactor = md.emissiveFactor;
+        g.metallicFactor = md.metallicFactor;
+        g.roughnessFactor = md.roughnessFactor;
+        g.normalScale = md.normalScale;
+        g.occlusionStrength = md.occlusionStrength;
+        g.alphaCutoff = md.alphaCutoff;
+        g.baseColorTexture = textureSlot(md.baseColorTexture, whiteSlot);
+        g.metallicRoughnessTexture = textureSlot(md.metallicRoughnessTexture, whiteSlot);
+        g.normalTexture = textureSlot(md.normalTexture, flatNormalSlot);
+        g.emissiveTexture = textureSlot(md.emissiveTexture, whiteSlot);
+        g.occlusionTexture = textureSlot(md.occlusionTexture, whiteSlot);
+        g.alphaMode = static_cast<uint32_t>(md.alphaMode);
         mats.push_back(g);
     }
     materialBuf_ = CreateDefaultBuffer(mats.data(), mats.size() * sizeof(GpuMaterial), uploads);
 
-    struct GpuMesh { UINT vb; D3D12_INDEX_BUFFER_VIEW ibv; UINT indexCount; };
+    // Pack all primitive vertex streams into a small number of large raw-buffer pages.
+    // A normal-sized scene uses one gBuffers[] descriptor regardless of primitive count.
+    // Pages cap byte offsets and raw SRV element counts well below their 32-bit limits.
+    constexpr UINT64 kGeometryPageBytes = 256ull * 1024ull * 1024ull;
+    constexpr UINT64 kMaxRawBufferBytes = static_cast<UINT64>(UINT_MAX) & ~UINT64(3);
+    struct MeshGeometryLocation { UINT pageIndex = 0; UINT vertexByteOffset = 0; };
+    std::vector<MeshGeometryLocation> geometryLocations(m.meshes.size());
+    std::vector<std::vector<size_t>> pageMeshes;
+    std::vector<UINT64> pageByteSizes;
+
+    for (size_t meshIndex = 0; meshIndex < m.meshes.size(); ++meshIndex) {
+        const MeshData& md = m.meshes[meshIndex];
+        if (md.vertices.empty())
+            throw std::runtime_error("Cannot upload mesh " + std::to_string(meshIndex) + ": it has no vertices.");
+
+        const UINT64 meshBytes = static_cast<UINT64>(md.vertices.size()) * sizeof(Vertex);
+        if (meshBytes > kMaxRawBufferBytes)
+            throw std::runtime_error("Mesh " + std::to_string(meshIndex) + " exceeds the 32-bit ByteAddressBuffer address range.");
+
+        bool startNewPage = pageMeshes.empty();
+        if (!startNewPage) {
+            const UINT64 used = pageByteSizes.back();
+            startNewPage = used >= kGeometryPageBytes || meshBytes > kGeometryPageBytes - used;
+        }
+        if (startNewPage) {
+            pageMeshes.emplace_back();
+            pageByteSizes.push_back(0);
+        }
+
+        const UINT64 byteOffset = pageByteSizes.back();
+        if (byteOffset > UINT_MAX || meshBytes > kMaxRawBufferBytes - byteOffset)
+            throw std::runtime_error("Geometry page exceeds the 32-bit ByteAddressBuffer address range.");
+        geometryLocations[meshIndex] = { static_cast<UINT>(pageMeshes.size() - 1), static_cast<UINT>(byteOffset) };
+        pageMeshes.back().push_back(meshIndex);
+        pageByteSizes.back() += meshBytes;
+    }
+
+    // Create one GPU raw SRV per page. Staging copies directly from the source MeshData arrays,
+    // avoiding a second scene-sized CPU vertex array during large GLTF imports.
+    std::vector<UINT> geometryPageSlots;
+    geometryPageSlots.reserve(pageMeshes.size());
+    for (size_t pageIndex = 0; pageIndex < pageMeshes.size(); ++pageIndex) {
+        const UINT64 pageBytes = pageByteSizes[pageIndex];
+        if (pageBytes == 0 || (pageBytes & 3u) != 0 || pageBytes / 4 > UINT_MAX)
+            throw std::runtime_error("Invalid packed geometry page size.");
+        if (bufCount_ >= kMaxBuffers)
+            throw std::runtime_error("Out of geometry page descriptor slots. Increase kMaxBuffers or reduce the geometry page size.");
+
+        ComPtr<ID3D12Resource> buffer;
+        D3D12_HEAP_PROPERTIES defaultHeap = HeapProps(D3D12_HEAP_TYPE_DEFAULT);
+        D3D12_RESOURCE_DESC bufferDesc = BufferDesc(pageBytes);
+        CHECK(dev_->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &bufferDesc,
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&buffer)));
+
+        ComPtr<ID3D12Resource> upload = CreateUploadBuffer(pageBytes);
+        uint8_t* mapped = nullptr;
+        CHECK(upload->Map(0, nullptr, reinterpret_cast<void**>(&mapped)));
+        for (size_t meshIndex : pageMeshes[pageIndex]) {
+            const MeshData& md = m.meshes[meshIndex];
+            const UINT64 byteOffset = geometryLocations[meshIndex].vertexByteOffset;
+            const UINT64 meshBytes = static_cast<UINT64>(md.vertices.size()) * sizeof(Vertex);
+            std::memcpy(mapped + byteOffset, md.vertices.data(), static_cast<size_t>(meshBytes));
+        }
+        upload->Unmap(0, nullptr);
+
+        cmd_->CopyBufferRegion(buffer.Get(), 0, upload.Get(), 0, pageBytes);
+        D3D12_RESOURCE_BARRIER pageBarrier = Transition(buffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        cmd_->ResourceBarrier(1, &pageBarrier);
+        uploads.push_back(upload);
+
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv = {};
+        srv.Format = DXGI_FORMAT_R32_TYPELESS;
+        srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srv.Buffer.NumElements = static_cast<UINT>(pageBytes / 4);
+        srv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+        const UINT local = bufCount_++;
+        dev_->CreateShaderResourceView(buffer.Get(), &srv, SrvCpu(kMaxTextures + local));
+        resources_.push_back(buffer);
+        geometryPageSlots.push_back(local);
+    }
+
+    struct GpuMesh { UINT vb; UINT vertexByteOffset; D3D12_INDEX_BUFFER_VIEW ibv; UINT indexCount; XMFLOAT3 boundsCenter; };
     std::vector<GpuMesh> meshes;
-    for (const MeshData& md : m.meshes) {
-        GpuMesh g;
-        g.vb         = CreateRawBuffer(md.vertices.data(), md.vertices.size() * sizeof(Vertex), uploads);
+    meshes.reserve(m.meshes.size());
+    for (size_t meshIndex = 0; meshIndex < m.meshes.size(); ++meshIndex) {
+        const MeshData& md = m.meshes[meshIndex];
+        GpuMesh g{};
+        g.vb = geometryPageSlots[geometryLocations[meshIndex].pageIndex];
+        g.vertexByteOffset = geometryLocations[meshIndex].vertexByteOffset;
+        {
+            XMFLOAT3 lo = md.vertices.front().pos;
+            XMFLOAT3 hi = md.vertices.front().pos;
+            for (const Vertex& v : md.vertices) {
+                lo.x = std::min(lo.x, v.pos.x); lo.y = std::min(lo.y, v.pos.y); lo.z = std::min(lo.z, v.pos.z);
+                hi.x = std::max(hi.x, v.pos.x); hi.y = std::max(hi.y, v.pos.y); hi.z = std::max(hi.z, v.pos.z);
+            }
+            g.boundsCenter = { (lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f, (lo.z + hi.z) * 0.5f };
+        }
         {
             const UINT64 ibBytes = md.indices.size() * sizeof(uint32_t);
             ComPtr<ID3D12Resource> ib = CreateDefaultBuffer(md.indices.data(), ibBytes, uploads, D3D12_RESOURCE_STATE_INDEX_BUFFER);
@@ -493,8 +657,23 @@ void Renderer::LoadModel(const ModelData& m)
 
     draws_.clear();
     for (const NodeData& n : m.nodes) {
-        const GpuMesh& g = meshes[n.mesh];
-        draws_.push_back({ g.vb, g.indexCount, (UINT)n.material, g.ibv, n.world });
+        if (n.mesh < 0 || static_cast<size_t>(n.mesh) >= meshes.size())
+            throw std::runtime_error("Node references an invalid mesh index.");
+        if (n.material < 0 || static_cast<size_t>(n.material) >= materialCount)
+            throw std::runtime_error("Node references an invalid material index.");
+        const GpuMesh& g = meshes[static_cast<size_t>(n.mesh)];
+        Draw draw{};
+        draw.vb = g.vb;
+        draw.vertexByteOffset = g.vertexByteOffset;
+        draw.indexCount = g.indexCount;
+        draw.material = static_cast<UINT>(n.material);
+        draw.ibv = g.ibv;
+        draw.world = n.world;
+        const XMVECTOR worldCenter = XMVector3TransformCoord(XMLoadFloat3(&g.boundsCenter), XMLoadFloat4x4(&n.world));
+        XMStoreFloat3(&draw.sortCenter, worldCenter);
+        draw.transparent = n.material < static_cast<int>(m.materials.size()) &&
+            m.materials[static_cast<size_t>(n.material)].alphaMode == MaterialAlphaMode::Blend;
+        draws_.push_back(draw);
     }
 
     CHECK(cmd_->Close());
@@ -521,8 +700,18 @@ void Renderer::Render(FXMMATRIX view, const XMFLOAT3& camPos)
     const XMMATRIX proj = XMMatrixPerspectiveFovLH(XM_PIDIV4, float(width_) / float(height_), 0.1f, 300.0f);
     XMStoreFloat4x4(&fc.viewProj, view * proj);
     fc.camPos = camPos;
-    XMStoreFloat3(&fc.lightDir, XMVector3Normalize(XMVectorSet(-0.45f, -1.0f, 0.35f, 0)));
-    fc.lightColor = { 1.0f, 0.96f, 0.88f };
+    const float azimuth = XMConvertToRadians(directionalLight_.azimuthDegrees);
+    const float elevation = XMConvertToRadians(directionalLight_.elevationDegrees);
+    const float cosElevation = cosf(elevation);
+    // gLightDir is the direction light rays travel; the shader negates it to
+    // obtain the surface-to-light vector used by the BRDF.
+    const XMVECTOR lightTravelDirection = XMVectorSet(
+        -cosElevation * sinf(azimuth),
+        -sinf(elevation),
+        -cosElevation * cosf(azimuth), 0.0f);
+    XMStoreFloat3(&fc.lightDir, XMVector3Normalize(lightTravelDirection));
+    fc.lightIntensity = directionalLight_.intensity;
+    fc.lightColor = directionalLight_.color;
     fc.ambient    = 0.18f;
     std::memcpy(f.cbPtr, &fc, sizeof(fc));
 
@@ -559,12 +748,36 @@ void Renderer::Render(FXMMATRIX view, const XMFLOAT3& camPos)
     gpu.ptr += UINT64(kMaxTextures) * srvInc_;
     cmd_->SetGraphicsRootDescriptorTable(4, gpu);
 
-    for (const Draw& d : draws_) {
-        const UINT ids[4] = { d.vb, d.material, 0, 0 };
+    auto drawOne = [&](const Draw& d) {
+        const UINT ids[4] = { d.vb, d.vertexByteOffset, d.material, 0 };
         cmd_->SetGraphicsRoot32BitConstants(0, 16, &d.world, 0);
         cmd_->SetGraphicsRoot32BitConstants(0, 4, ids, 16);
         cmd_->IASetIndexBuffer(&d.ibv);
         cmd_->DrawIndexedInstanced(d.indexCount, 1, 0, 0, 0); // SV_VertexID == index value
+    };
+
+    // OPAQUE and MASK first: normal depth writes preserve early-Z and MASK uses clip().
+    for (const Draw& d : draws_) {
+        if (!d.transparent) drawOne(d);
+    }
+
+    // BLEND last, sorted back-to-front in view space. Depth testing remains on,
+    // while psoBlend_ disables depth writes so farther transparent layers remain visible.
+    std::vector<std::pair<float, const Draw*>> transparent;
+    transparent.reserve(draws_.size());
+    for (const Draw& d : draws_) {
+        if (d.transparent) {
+            const XMVECTOR viewCenter = XMVector3TransformCoord(XMLoadFloat3(&d.sortCenter), view);
+            XMFLOAT3 v;
+            XMStoreFloat3(&v, viewCenter);
+            transparent.emplace_back(v.z, &d);
+        }
+    }
+    if (!transparent.empty()) {
+        std::stable_sort(transparent.begin(), transparent.end(),
+            [](const auto& a, const auto& b) { return a.first > b.first; });
+        cmd_->SetPipelineState(psoBlend_.Get());
+        for (const auto& item : transparent) drawOne(*item.second);
     }
 
     // UI pass: drawn on top, into the UNORM view of the same back buffer, no depth.

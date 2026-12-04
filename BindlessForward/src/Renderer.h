@@ -2,11 +2,23 @@
 #include "Common.h"
 #include "Model.h"
 
+// Directional light is specified by azimuth/elevation in degrees. The direction
+// points from the shaded surface toward the light source. Intensity is a
+// linear scalar applied to direct PBR lighting; color is linear RGB.
+struct DirectionalLightSettings
+{
+    float azimuthDegrees = 127.9f;
+    float elevationDegrees = 60.3f;
+    float intensity = 1.0f;
+    DirectX::XMFLOAT3 color = { 1.0f, 0.96f, 0.88f };
+};
+
 // Minimal D3D12 forward renderer.
 //
 // Bindless layout (one shader-visible CBV/SRV/UAV heap):
 //   [0 .. kMaxTextures)                      Texture2D SRVs   -> gTextures[] (space1)
-//   [kMaxTextures .. kMaxTextures+kMaxBuf)   raw buffer SRVs  -> gBuffers[]  (space2): all vertex buffers (indices use a normal index buffer, see below)
+//   [kMaxTextures .. kMaxTextures+kMaxBuf)   raw buffer SRVs  -> gBuffers[]  (space2): shared geometry pages
+// Mesh primitives share large vertex pages; each draw carries a page SRV index and byte offset.
 // Materials are a structured buffer bound as a root SRV. Each draw = 20 root constants.
 class Renderer
 {
@@ -21,6 +33,7 @@ public:
     void InitImGui(HWND hwnd);              // call after Init
     void BeginUI();                         // starts an ImGui frame; build UI after this, then call Render()
     void Resize(UINT width, UINT height);
+    void SetDirectionalLight(const DirectionalLightSettings& settings);
     void Render(DirectX::FXMMATRIX view, const DirectX::XMFLOAT3& camPos);
 
     void SetVSync(bool on) { vsync_ = on; }
@@ -29,6 +42,8 @@ public:
 
     static constexpr UINT kFrames      = 3;   // swap-chain buffers == frames in flight
     static constexpr UINT kMaxTextures = 256; // keep in sync with Forward.hlsl
+    // Descriptor slots now represent geometry pages, not individual glTF primitives.
+    // At 256 MiB/page this supports up to 64 GiB of packed vertex data with 256 slots.
     static constexpr UINT kMaxBuffers  = 256;
     static constexpr UINT kImGuiSlot   = kMaxTextures + kMaxBuffers; // one extra heap slot for ImGui's font texture
 
@@ -42,9 +57,11 @@ private:
     };
     struct Draw
     {
-        UINT                      vb, indexCount, material; // vb = index into gBuffers[]
-        D3D12_INDEX_BUFFER_VIEW   ibv;                      // real IB so the GPU's post-transform vertex cache works
+        UINT                      vb, vertexByteOffset, indexCount, material; // shared geometry page + byte offset
+        D3D12_INDEX_BUFFER_VIEW   ibv;                                          // per-mesh IB for the post-transform cache
         DirectX::XMFLOAT4X4       world;
+        DirectX::XMFLOAT3         sortCenter; // world-space mesh bounds center for BLEND sorting
+        bool                      transparent = false;
     };
     using Uploads = std::vector<ComPtr<ID3D12Resource>>;
 
@@ -57,7 +74,6 @@ private:
     ComPtr<ID3D12Resource> CreateDefaultBuffer(const void* data, UINT64 bytes, Uploads& uploads,
         D3D12_RESOURCE_STATES finalState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     UINT                   CreateTexture(const TextureData& tex, Uploads& uploads); // returns heap slot
-    UINT                   CreateRawBuffer(const void* data, UINT64 bytes, Uploads& uploads); // returns gBuffers[] index
     D3D12_CPU_DESCRIPTOR_HANDLE SrvCpu(UINT heapSlot) const;
 
     UINT width_ = 0, height_ = 0;
@@ -65,6 +81,7 @@ private:
     bool tearing_ = false;
     bool imguiReady_ = false;
     bool uiBegun_    = false;
+    DirectionalLightSettings directionalLight_{};
 
     ComPtr<IDXGIFactory6>              factory_;
     ComPtr<ID3D12Device>               dev_;
@@ -80,7 +97,8 @@ private:
     UINT64                             fenceValue_ = 0;
     HANDLE                             fenceEvent_ = nullptr;
     ComPtr<ID3D12RootSignature>        rootSig_;
-    ComPtr<ID3D12PipelineState>        pso_;
+    ComPtr<ID3D12PipelineState>        pso_;      // opaque + mask
+    ComPtr<ID3D12PipelineState>        psoBlend_; // alpha blended, depth test on / depth writes off
 
     // Scene
     std::vector<ComPtr<ID3D12Resource>> resources_; // keeps GPU resources alive

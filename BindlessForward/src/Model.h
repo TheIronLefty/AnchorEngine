@@ -1,6 +1,6 @@
 #pragma once
-// CPU-side model description + procedural content + a tiny OBJ loader.
-// No external dependencies; the renderer turns this into bindless GPU resources.
+// CPU-side model description + procedural content + glTF importer interface.
+// The renderer turns this data into bindless GPU resources.
 #include <DirectXMath.h>
 #include <meshoptimizer.h>
 
@@ -9,11 +9,8 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <functional>
-#include <sstream>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace vertex_packing
@@ -117,17 +114,37 @@ struct MeshData
     std::vector<uint32_t> indices;
 };
 
-struct TextureData // RGBA8, mip 0 only (renderer builds the chain)
+struct TextureData // RGBA8, mip 0 only; renderer builds a color-space-correct mip chain
 {
     uint32_t              width = 0, height = 0;
     std::vector<uint32_t> pixels; // 0xAABBGGRR
+    bool                  srgb = true; // base-color/emissive = true; data maps = false
 };
 
+enum class MaterialAlphaMode : uint32_t
+{
+    Opaque = 0,
+    Mask = 1,
+    Blend = 2, // source-over alpha blending; rendered after opaque/masked geometry
+};
+
+// glTF 2.0 metallic-roughness material subset. Texture indices refer to
+// ModelData::textures; -1 selects the renderer's default texture.
 struct MaterialData
 {
-    DirectX::XMFLOAT4 baseColor = { 1, 1, 1, 1 }; // linear
-    int               texture   = -1;             // index into ModelData::textures, -1 = white
-    float             shininess = 32.0f;
+    DirectX::XMFLOAT4 baseColorFactor = { 1, 1, 1, 1 };
+    DirectX::XMFLOAT3 emissiveFactor = { 0, 0, 0 };
+    float metallicFactor = 1.0f;
+    float roughnessFactor = 1.0f;
+    float normalScale = 1.0f;
+    float occlusionStrength = 1.0f;
+    float alphaCutoff = 0.5f;
+    int baseColorTexture = -1;
+    int metallicRoughnessTexture = -1;
+    int normalTexture = -1;
+    int emissiveTexture = -1;
+    int occlusionTexture = -1;
+    MaterialAlphaMode alphaMode = MaterialAlphaMode::Opaque;
 };
 
 struct NodeData
@@ -255,18 +272,19 @@ inline ModelData MakeDemoScene()
     md.textures.push_back(MakeStripes(256, 8, Rgba(60, 110, 220), Rgba(235, 240, 250)));  // 2
     md.textures.push_back(MakeGrid(256, 4, Rgba(25, 70, 80), Rgba(120, 230, 220)));       // 3
 
-    auto mat = [&](float r, float g, float b, int tex, float shin) {
+    auto mat = [&](float r, float g, float b, int tex, float roughness, float metallic) {
         MaterialData m;
-        m.baseColor = { r, g, b, 1 };
-        m.texture   = tex;
-        m.shininess = shin;
+        m.baseColorFactor = { r, g, b, 1 };
+        m.baseColorTexture = tex;
+        m.roughnessFactor = roughness;
+        m.metallicFactor = metallic;
         md.materials.push_back(m);
     };
-    mat(1, 1, 1, 0, 16);          // 0 ground
-    mat(1, 1, 1, 1, 64);          // 1
-    mat(1, 1, 1, 2, 128);         // 2
-    mat(1, 1, 1, 3, 16);          // 3
-    mat(1.0f, 0.35f, 0.3f, 0, 256); // 4 tinted checker, tight highlight
+    mat(1, 1, 1, 0, 0.88f, 0.0f);         // ground
+    mat(1, 1, 1, 1, 0.55f, 0.0f);         // dielectric
+    mat(1, 1, 1, 2, 0.28f, 0.75f);        // metallic
+    mat(1, 1, 1, 3, 0.82f, 0.0f);         // rough dielectric
+    mat(1.0f, 0.35f, 0.3f, 0, 0.16f, 0.0f); // smooth red dielectric
 
     md.meshes.push_back(MakePlane(30.0f, 12.0f)); // 0
     md.meshes.push_back(MakeSphere(32, 64));      // 1
@@ -280,114 +298,9 @@ inline ModelData MakeDemoScene()
     return md;
 }
 
-// Minimal OBJ: v / vt / vn / f (polygons are fan-triangulated). Recentred on XZ, sitting on y=0, 2 units tall.
-inline bool LoadObj(const std::filesystem::path& path, MeshData& out)
-{
-    std::ifstream f(path);
-    if (!f) return false;
+// Loads a glTF 2.0 scene (.gltf or .glb), including geometry, node transforms,
+// core metallic-roughness materials and PNG/JPEG textures.
+// Returns false and optionally writes a diagnostic to error on failure.
+bool LoadGltf(const std::filesystem::path& path, ModelData& out, std::string* error = nullptr);
 
-    std::vector<XMFLOAT3> P, N;
-    std::vector<XMFLOAT2> T;
-    std::unordered_map<std::string, uint32_t> cache;
-    std::string line;
-
-    auto fix = [](int i, size_t n) { return i > 0 ? i - 1 : (i < 0 ? int(n) + i : -1); };
-
-    while (std::getline(f, line)) {
-        std::istringstream ss(line);
-        std::string tag;
-        ss >> tag;
-        if (tag == "v")       { XMFLOAT3 p; ss >> p.x >> p.y >> p.z; P.push_back(p); }
-        else if (tag == "vn") { XMFLOAT3 n; ss >> n.x >> n.y >> n.z; N.push_back(n); }
-        else if (tag == "vt") { XMFLOAT2 t; ss >> t.x >> t.y; t.y = 1.0f - t.y; T.push_back(t); }
-        else if (tag == "f") {
-            std::vector<uint32_t> face;
-            std::string tok;
-            while (ss >> tok) {
-                auto it = cache.find(tok);
-                if (it == cache.end()) {
-                    int idx[3] = { 0, 0, 0 };
-                    size_t s = 0;
-                    for (int k = 0; k < 3 && s <= tok.size(); ++k) {
-                        size_t e = tok.find('/', s);
-                        std::string part = tok.substr(s, e == std::string::npos ? std::string::npos : e - s);
-                        if (!part.empty()) idx[k] = std::stoi(part);
-                        if (e == std::string::npos) break;
-                        s = e + 1;
-                    }
-                    const int pi = fix(idx[0], P.size()), ti = fix(idx[1], T.size()), ni = fix(idx[2], N.size());
-                    if (pi < 0) return false;
-                    const XMFLOAT2 uv = ti >= 0 ? T[ti] : XMFLOAT2{ 0, 0 };
-                    const XMFLOAT3 normal = ni >= 0 ? N[ni] : XMFLOAT3{ 0, 0, 0 };
-                    Vertex v(P[pi], normal, uv);
-                    it = cache.emplace(tok, (uint32_t)out.vertices.size()).first;
-                    out.vertices.push_back(v);
-                }
-                face.push_back(it->second);
-            }
-            for (size_t k = 2; k < face.size(); ++k)
-                out.indices.insert(out.indices.end(), { face[0], face[k - 1], face[k] });
-        }
-    }
-    if (out.vertices.empty() || out.indices.empty()) return false;
-
-    // Smooth normals if the file had none. Accumulate in float precision and
-    // quantize once after normalization; never accumulate into packed values.
-    if (N.empty()) {
-        std::vector<XMFLOAT3> normalAccum(out.vertices.size(), XMFLOAT3{ 0, 0, 0 });
-        for (size_t i = 0; i + 2 < out.indices.size(); i += 3) {
-            const uint32_t ia = out.indices[i];
-            const uint32_t ib = out.indices[i + 1];
-            const uint32_t ic = out.indices[i + 2];
-            const XMFLOAT3& a = out.vertices[ia].pos;
-            const XMFLOAT3& b = out.vertices[ib].pos;
-            const XMFLOAT3& c = out.vertices[ic].pos;
-            const XMVECTOR faceNormal = XMVector3Cross(XMLoadFloat3(&b) - XMLoadFloat3(&a), XMLoadFloat3(&c) - XMLoadFloat3(&a));
-            XMFLOAT3 fn;
-            XMStoreFloat3(&fn, faceNormal);
-            for (uint32_t index : { ia, ib, ic }) {
-                normalAccum[index].x += fn.x;
-                normalAccum[index].y += fn.y;
-                normalAccum[index].z += fn.z;
-            }
-        }
-        for (size_t i = 0; i < out.vertices.size(); ++i) {
-            XMFLOAT3 normal;
-            XMStoreFloat3(&normal, XMVector3Normalize(XMLoadFloat3(&normalAccum[i])));
-            out.vertices[i].SetNormal(normal);
-        }
-    }
-
-    // Normalise placement/size.
-    XMFLOAT3 mn = out.vertices[0].pos, mx = mn;
-    for (const Vertex& v : out.vertices) {
-        mn = { std::min(mn.x, v.pos.x), std::min(mn.y, v.pos.y), std::min(mn.z, v.pos.z) };
-        mx = { std::max(mx.x, v.pos.x), std::max(mx.y, v.pos.y), std::max(mx.z, v.pos.z) };
-    }
-    const float h = std::max(mx.y - mn.y, 1e-6f), s = 2.0f / h;
-    const float cx = 0.5f * (mn.x + mx.x), cz = 0.5f * (mn.z + mx.z);
-    for (Vertex& v : out.vertices) v.pos = { (v.pos.x - cx) * s, (v.pos.y - mn.y) * s, (v.pos.z - cz) * s };
-
-    // Optimize triangle order first for the post-transform vertex cache, then
-    // reorder the interleaved vertex buffer for linear vertex-fetch locality.
-    // meshopt_optimizeVertexFetch also remaps the index buffer to the new order.
-    // Run this once after all vertex attributes and final positions are ready.
-    if (out.indices.size() >= 3 && (out.indices.size() % 3) == 0 && !out.vertices.empty()) {
-        meshopt_optimizeVertexCache(
-            out.indices.data(), out.indices.data(), out.indices.size(), out.vertices.size());
-
-        const size_t optimizedVertexCount = meshopt_optimizeVertexFetch(
-            out.vertices.data(),
-            out.indices.data(),
-            out.indices.size(),
-            out.vertices.data(),
-            out.vertices.size(),
-            sizeof(Vertex));
-
-        // Unreferenced vertices are removed by the fetch optimizer.
-        out.vertices.resize(optimizedVertexCount);
-    }
-
-    return true;
-}
 } // namespace procedural

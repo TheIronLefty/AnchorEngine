@@ -44,6 +44,7 @@ bool        g_demoRequested = false;
 std::string g_sceneName     = "Demo scene";
 std::string g_status;                 // last error shown in the UI
 size_t      g_triangles = 0, g_draws = 0;
+DirectionalLightSettings g_directionalLight{};
 
 float g_frameMs[120] = {};
 int   g_frameOffset  = 0;
@@ -57,14 +58,33 @@ std::string Utf8(const std::wstring& w)
     return s;
 }
 
-// Demo scene, or ground plane + the given OBJ at the origin.
-void ApplyScene(const MeshData* obj, const std::string& name)
+// Demo scene, or ground plane + all meshes/materials from the imported glTF scene.
+void ApplyScene(const ModelData* imported, const std::string& name)
 {
     ModelData md = procedural::MakeDemoScene();
-    if (obj) {
+    if (imported) {
         md.nodes.erase(md.nodes.begin() + 1, md.nodes.end()); // keep only the ground plane
-        md.meshes.push_back(*obj);
-        procedural::AddNode(md, (int)md.meshes.size() - 1, 1, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+
+        const int meshBase = static_cast<int>(md.meshes.size());
+        const int materialBase = static_cast<int>(md.materials.size());
+        const int textureBase = static_cast<int>(md.textures.size());
+        md.textures.insert(md.textures.end(), imported->textures.begin(), imported->textures.end());
+
+        for (MaterialData material : imported->materials) {
+            auto offsetTexture = [&](int& index) { if (index >= 0) index += textureBase; };
+            offsetTexture(material.baseColorTexture);
+            offsetTexture(material.metallicRoughnessTexture);
+            offsetTexture(material.normalTexture);
+            offsetTexture(material.emissiveTexture);
+            offsetTexture(material.occlusionTexture);
+            md.materials.push_back(material);
+        }
+        md.meshes.insert(md.meshes.end(), imported->meshes.begin(), imported->meshes.end());
+        for (NodeData node : imported->nodes) {
+            node.mesh += meshBase;
+            node.material += materialBase;
+            md.nodes.push_back(node);
+        }
     }
     g_triangles = 0;
     for (const NodeData& n : md.nodes) g_triangles += md.meshes[n.mesh].indices.size() / 3;
@@ -74,32 +94,28 @@ void ApplyScene(const MeshData* obj, const std::string& name)
     g_sceneName = name;
 }
 
-bool LoadObjScene(const std::filesystem::path& path)
+bool LoadGltfScene(const std::filesystem::path& path)
 {
-    MeshData mesh;
-    try {
-        if (!procedural::LoadObj(path, mesh)) {
-            g_status = "Could not read '" + Utf8(path.filename().wstring()) + "' (empty or invalid OBJ).";
-            return false;
-        }
-    } catch (const std::exception&) {
-        g_status = "Failed to parse '" + Utf8(path.filename().wstring()) + "'.";
+    ModelData imported;
+    std::string error;
+    if (!procedural::LoadGltf(path, imported, &error)) {
+        g_status = "Could not load '" + Utf8(path.filename().wstring()) + "': " + error;
         return false;
     }
-    ApplyScene(&mesh, Utf8(path.filename().wstring()));
+    ApplyScene(&imported, Utf8(path.filename().wstring()));
     g_status.clear();
     return true;
 }
 
-bool PickObjFile(HWND owner, std::wstring& out)
+bool PickGltfFile(HWND owner, std::wstring& out)
 {
     wchar_t buf[MAX_PATH] = {};
     OPENFILENAMEW ofn     = { sizeof(ofn) };
     ofn.hwndOwner         = owner;
-    ofn.lpstrFilter       = L"Wavefront OBJ (*.obj)\0*.obj\0All files (*.*)\0*.*\0\0";
+    ofn.lpstrFilter       = L"glTF 2.0 (*.gltf;*.glb)\0*.gltf;*.glb\0All files (*.*)\0*.*\0\0";
     ofn.lpstrFile         = buf;
     ofn.nMaxFile          = MAX_PATH;
-    ofn.lpstrTitle        = L"Open OBJ";
+    ofn.lpstrTitle        = L"Open glTF / GLB";
     ofn.Flags             = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     if (!GetOpenFileNameW(&ofn)) return false;
     out = buf;
@@ -124,12 +140,22 @@ void DrawUI()
             ImGui::TextDisabled("Tearing unsupported - may stay capped");
 
         ImGui::Separator();
-        if (ImGui::Button("Open OBJ...")) g_openRequested = true;
+        if (ImGui::Button("Open glTF / GLB...")) g_openRequested = true;
         ImGui::SameLine();
         if (ImGui::Button("Demo scene")) g_demoRequested = true;
 
         ImGui::Text("Scene: %s", g_sceneName.c_str());
         ImGui::Text("%zu triangles, %zu draws", g_triangles, g_draws);
+
+        if (ImGui::CollapsingHeader("Directional Light", ImGuiTreeNodeFlags_DefaultOpen)) {
+            ImGui::SliderFloat("Azimuth", &g_directionalLight.azimuthDegrees, -180.0f, 180.0f, "%.1f deg");
+            ImGui::SliderFloat("Elevation", &g_directionalLight.elevationDegrees, -90.0f, 90.0f, "%.1f deg");
+            ImGui::SliderFloat("Intensity", &g_directionalLight.intensity, 0.0f, 20.0f, "%.2f");
+            ImGui::ColorEdit3("Color (linear)", &g_directionalLight.color.x);
+            if (ImGui::Button("Reset light")) g_directionalLight = DirectionalLightSettings{};
+            ImGui::TextDisabled("Shadows: not implemented yet");
+        }
+
         if (!g_status.empty()) {
             ImGui::PushTextWrapPos(ImGui::GetFontSize() * 18.0f);
             ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.4f, 1.0f), "%s", g_status.c_str());
@@ -237,9 +263,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow)
         g_renderer.Init(hwnd, client.right - client.left, client.bottom - client.top);
         g_renderer.InitImGui(hwnd);
 
-        // Optional: BindlessForward.exe model.obj
+        // Optional: BindlessForward.exe model.gltf or model.glb
         if (__argc > 1) {
-            if (!LoadObjScene(std::filesystem::path(__wargv[1]))) ApplyScene(nullptr, "Demo scene");
+            if (!LoadGltfScene(std::filesystem::path(__wargv[1]))) ApplyScene(nullptr, "Demo scene");
         } else {
             ApplyScene(nullptr, "Demo scene");
         }
@@ -272,6 +298,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow)
 
                 g_renderer.BeginUI();
                 DrawUI();
+                g_renderer.SetDirectionalLight(g_directionalLight);
                 const XMVECTOR eye = XMLoadFloat3(&g_cam.pos);
                 g_renderer.Render(XMMatrixLookToLH(eye, g_cam.Forward(), XMVectorSet(0, 1, 0, 0)), g_cam.pos);
             } else {
@@ -287,7 +314,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow)
             if (g_openRequested) {
                 g_openRequested = false;
                 std::wstring path;
-                if (PickObjFile(hwnd, path)) LoadObjScene(path);
+                if (PickGltfFile(hwnd, path)) LoadGltfScene(path);
                 QueryPerformanceCounter(&prev); // ignore the time spent in the dialog
             }
         }

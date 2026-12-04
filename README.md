@@ -1,6 +1,6 @@
-# BindlessForward
+# AnchorEngine
 
-Minimal Direct3D 12 forward renderer with a fully bindless model path. Visual Studio 2022 solution, no external dependencies.
+Minimal Direct3D 12 forward renderer with a fully bindless model path.
 
 ## Build & run
 1. Open `BindlessForward.sln` (VS 2022, "Desktop development with C++", Windows 10/11 SDK).
@@ -32,8 +32,3 @@ ImGui's font texture sits in one extra heap slot after the bindless ranges, and 
 - `src/main.cpp` - window, fly camera, loop
 - `third_party/imgui/` - Dear ImGui v1.91.9 (MIT, see `LICENSE.txt`) with the Win32 + DX12 backends, compiled into the project
 - `shaders/Forward.hlsl` - vertex pulling + Blinn-Phong; compiled at runtime with FXC (SM 5.1); copied next to the exe by a post-build step
-
-## Upgrading to SM 6.6 dynamic resources
-Swap `D3DCompileFromFile` for DXC (`dxcompiler`), target `vs_6_6/ps_6_6`, replace `gTextures[]`/`gBuffers[]` with
-`ResourceDescriptorHeap[idx]`, create the root signature with `CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED`, and drop both descriptor tables.
-The CPU side (slots in one heap, indices in constants) stays the same.

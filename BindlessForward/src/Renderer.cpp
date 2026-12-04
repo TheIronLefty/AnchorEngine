@@ -19,6 +19,12 @@ struct FrameConstants // matches cbuffer Frame in Forward.hlsl
     XMFLOAT3   camPos;     float pad0;
     XMFLOAT3   lightDir;   float lightIntensity;
     XMFLOAT3   lightColor; float ambient;
+    XMFLOAT4X4 shadowMatrices[Renderer::kMaxCascades];
+    XMFLOAT4   shadowSplits;
+    XMFLOAT4   shadowDepthPerTexel;
+    XMFLOAT4   shadowParams; // inv resolution, depth bias, slope bias, strength
+    uint32_t   shadowCascadeCount, shadowFilterMode;
+    float      shadowBlend, shadowFade;
 };
 
 struct GpuMaterial // matches struct Material in Forward.hlsl (80 bytes)
@@ -41,9 +47,29 @@ float LinearToSrgb(float value)
     return value <= 0.0031308f ? value * 12.92f : 1.055f * std::pow(value, 1.0f / 2.4f) - 0.055f;
 }
 static_assert(sizeof(Vertex) == 20, "Vertex layout");
-static_assert(sizeof(FrameConstants) <= 256, "Frame CB must fit in 256 bytes");
+static_assert(sizeof(FrameConstants) == 432, "Frame CB layout must match HLSL");
+constexpr UINT kCbSize = (sizeof(FrameConstants) + 255u) & ~255u;
+constexpr float kCameraNear = 0.1f, kCameraFar = 300.0f;
+constexpr float kCameraFov = XM_PIDIV4;
 
-constexpr UINT kCbSize = 256;
+// Transform an axis-aligned bounding box's half extents by the absolute linear part.
+XMFLOAT3 TransformExtents(const XMFLOAT3& e, FXMMATRIX matrix)
+{
+    XMFLOAT4X4 m;
+    XMStoreFloat4x4(&m, matrix);
+    return {
+        fabsf(m._11)*e.x + fabsf(m._21)*e.y + fabsf(m._31)*e.z,
+        fabsf(m._12)*e.x + fabsf(m._22)*e.y + fabsf(m._32)*e.z,
+        fabsf(m._13)*e.x + fabsf(m._23)*e.y + fabsf(m._33)*e.z
+    };
+}
+struct ShadowBounds { XMFLOAT3 center, extent; };
+struct CascadeBounds { float x, y, radius, minZ, maxZ; };
+bool OverlapsXY(const ShadowBounds& b, const CascadeBounds& c)
+{
+    return fabsf(b.center.x - c.x) <= b.extent.x + c.radius &&
+           fabsf(b.center.y - c.y) <= b.extent.y + c.radius;
+}
 
 std::wstring ExeDir()
 {
@@ -99,6 +125,25 @@ void Renderer::SetDirectionalLight(const DirectionalLightSettings& settings)
         std::max(0.0f, std::min(1.0f, finiteOr(settings.color.y, 0.96f))),
         std::max(0.0f, std::min(1.0f, finiteOr(settings.color.z, 0.88f)))
     };
+}
+
+void Renderer::SetShadows(const ShadowSettings& settings)
+{
+    shadowSettings_ = settings;
+    auto clamp = [](float x, float fallback, float lo, float hi) {
+        return std::max(lo, std::min(hi, std::isfinite(x) ? x : fallback));
+    };
+    auto& sh = shadowSettings_;
+    sh.resolution = std::max(512, std::min(4096, sh.resolution));
+    sh.cascadeCount = std::max(1, std::min(4, sh.cascadeCount));
+    sh.filterMode = std::max(0, std::min(2, sh.filterMode));
+    sh.distance = clamp(sh.distance, 80.0f, 1.0f, kCameraFar);
+    sh.splitLambda = clamp(sh.splitLambda, 0.65f, 0.0f, 1.0f);
+    sh.cascadeBlend = clamp(sh.cascadeBlend, 0.10f, 0.0f, 0.30f);
+    sh.distanceFade = clamp(sh.distanceFade, 0.10f, 0.0f, 0.50f);
+    sh.depthBias = clamp(sh.depthBias, 0.6f, 0.0f, 20.0f);
+    sh.slopeBias = clamp(sh.slopeBias, 1.5f, 0.0f, 20.0f);
+    sh.strength = clamp(sh.strength, 1.0f, 0.0f, 1.0f);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -171,8 +216,9 @@ void Renderer::Init(HWND hwnd, UINT w, UINT h)
         CHECK(dev_->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&out)));
     };
     makeHeap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, kFrames * 2, false, rtvHeap_); // [0,kFrames): sRGB views (scene), [kFrames,2*kFrames): UNORM views (UI)
-    makeHeap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1, false, dsvHeap_);
-    makeHeap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kMaxTextures + kMaxBuffers + 1, true, srvHeap_);
+    makeHeap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1 + kMaxCascades, false, dsvHeap_);
+    makeHeap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kShadowSlot + 1, true, srvHeap_);
+    dsvInc_ = dev_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
     rtvInc_ = dev_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
     srvInc_ = dev_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
@@ -190,6 +236,14 @@ void Renderer::Init(HWND hwnd, UINT w, UINT h)
 
     ClearBindlessSlots();
 
+    // Keep a valid descriptor even if shadows are disabled before first render.
+    D3D12_SHADER_RESOURCE_VIEW_DESC nullShadow = {};
+    nullShadow.Format = DXGI_FORMAT_R32_FLOAT;
+    nullShadow.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+    nullShadow.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    nullShadow.Texture2DArray.MipLevels = 1;
+    nullShadow.Texture2DArray.ArraySize = 1;
+    dev_->CreateShaderResourceView(nullptr, &nullShadow, SrvCpu(kShadowSlot));
     CreateSizeDependent();
     CreatePipeline();
 }
@@ -199,6 +253,51 @@ D3D12_CPU_DESCRIPTOR_HANDLE Renderer::SrvCpu(UINT heapSlot) const
     D3D12_CPU_DESCRIPTOR_HANDLE h = srvHeap_->GetCPUDescriptorHandleForHeapStart();
     h.ptr += SIZE_T(heapSlot) * srvInc_;
     return h;
+}
+
+D3D12_CPU_DESCRIPTOR_HANDLE Renderer::ShadowDsv(UINT cascade) const
+{
+    auto h = dsvHeap_->GetCPUDescriptorHandleForHeapStart();
+    h.ptr += SIZE_T(1 + cascade) * dsvInc_;
+    return h;
+}
+
+void Renderer::EnsureShadowMaps()
+{
+    const UINT resolution = static_cast<UINT>(shadowSettings_.resolution);
+    const UINT count = static_cast<UINT>(shadowSettings_.cascadeCount);
+    if (shadowMap_ && resolution == shadowResolution_ && count == shadowCascadeCount_) return;
+    // Descriptor replacement must not race any previously submitted frames.
+    if (shadowMap_) WaitIdle();
+    shadowMap_.Reset();
+    D3D12_RESOURCE_DESC desc = Tex2DDesc(DXGI_FORMAT_R32_TYPELESS, resolution, resolution, 1,
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+    desc.DepthOrArraySize = static_cast<UINT16>(count);
+    D3D12_CLEAR_VALUE clear = {};
+    clear.Format = DXGI_FORMAT_D32_FLOAT;
+    clear.DepthStencil.Depth = 1.0f;
+    const auto heap = HeapProps(D3D12_HEAP_TYPE_DEFAULT);
+    CHECK(dev_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &clear, IID_PPV_ARGS(&shadowMap_)));
+    for (UINT c = 0; c < count; ++c) {
+        D3D12_DEPTH_STENCIL_VIEW_DESC dsv = {};
+        dsv.Format = DXGI_FORMAT_D32_FLOAT;
+        dsv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
+        dsv.Texture2DArray.FirstArraySlice = c;
+        dsv.Texture2DArray.ArraySize = 1;
+        dev_->CreateDepthStencilView(shadowMap_.Get(), &dsv, ShadowDsv(c));
+    }
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv = {};
+    srv.Format = DXGI_FORMAT_R32_FLOAT;
+    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv.Texture2DArray.MipLevels = 1;
+    srv.Texture2DArray.ArraySize = count;
+    // Also covers first allocation after frames with a null SRV were submitted.
+    if (!shadowResolution_) WaitIdle();
+    dev_->CreateShaderResourceView(shadowMap_.Get(), &srv, SrvCpu(kShadowSlot));
+    shadowResolution_ = resolution;
+    shadowCascadeCount_ = count;
 }
 
 void Renderer::CreateSizeDependent()
@@ -257,7 +356,7 @@ void Renderer::WaitIdle()
 // ------------------------------------------------------------------------------------------------
 void Renderer::CreatePipeline()
 {
-    // Root signature (5 params, 26 DWORDs):
+    // Main root signature (6 params, 27 DWORDs); shadow root uses the first five:
     //  0: 20 root constants  b0         per-draw: world matrix + {geometry page, byte offset, material}
     //  1: root CBV           b1         per-frame
     //  2: root SRV           t0,space0  material StructuredBuffer
@@ -266,7 +365,8 @@ void Renderer::CreatePipeline()
     D3D12_DESCRIPTOR_RANGE texRange = { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, kMaxTextures, 0, 1, 0 };
     D3D12_DESCRIPTOR_RANGE bufRange = { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, kMaxBuffers, 0, 2, 0 };
 
-    D3D12_ROOT_PARAMETER p[5] = {};
+    D3D12_DESCRIPTOR_RANGE shadowRange = { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 3, 0 };
+    D3D12_ROOT_PARAMETER p[6] = {};
     p[0].ParameterType            = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     p[0].Constants                = { 0, 0, 20 };
     p[0].ShaderVisibility         = D3D12_SHADER_VISIBILITY_ALL;
@@ -294,11 +394,34 @@ void Renderer::CreatePipeline()
     ss.ShaderRegister   = 0;
     ss.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
-    D3D12_ROOT_SIGNATURE_DESC rs = { 5, p, 1, &ss, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+    p[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    p[5].DescriptorTable = { 1, &shadowRange };
+    p[5].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    D3D12_STATIC_SAMPLER_DESC samplers[3] = { ss, ss, ss };
+    samplers[1].Filter = D3D12_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT;
+    samplers[1].AddressU = samplers[1].AddressV = samplers[1].AddressW = D3D12_TEXTURE_ADDRESS_MODE_BORDER;
+    samplers[1].ComparisonFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+    samplers[1].MaxAnisotropy = 1;
+    samplers[1].MaxLOD = 0.0f;
+    samplers[1].ShaderRegister = 1;
+    samplers[2] = samplers[1];
+    samplers[2].Filter = D3D12_FILTER_COMPARISON_MIN_MAG_MIP_POINT;
+    samplers[2].ShaderRegister = 2;
+
+    D3D12_ROOT_SIGNATURE_DESC rs = { 6, p, 3, samplers, D3D12_ROOT_SIGNATURE_FLAG_NONE };
     ComPtr<ID3DBlob> blob, err;
     if (FAILED(D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &err)))
         throw std::runtime_error(std::string("Root signature: ") + (err ? (const char*)err->GetBufferPointer() : "?"));
     CHECK(dev_->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&rootSig_)));
+
+    // Depth pass has no shadow SRV binding: the array is in DEPTH_WRITE state.
+    rs.NumParameters = 5;
+    rs.NumStaticSamplers = 1;
+    rs.pStaticSamplers = &ss;
+    blob.Reset(); err.Reset();
+    if (FAILED(D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &err)))
+        throw std::runtime_error(std::string("Shadow root signature: ") + (err ? (const char*)err->GetBufferPointer() : "?"));
+    CHECK(dev_->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&shadowRootSig_)));
 
     const std::wstring path = ExeDir() + L"shaders\\Forward.hlsl";
     ComPtr<ID3DBlob> vs = CompileShader(path, "VSMain", "vs_5_1");
@@ -352,6 +475,22 @@ void Renderer::CreatePipeline()
     blendRT.BlendOpAlpha          = D3D12_BLEND_OP_ADD;
     blend.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
     CHECK(dev_->CreateGraphicsPipelineState(&blend, IID_PPV_ARGS(&psoBlend_)));
+
+    auto shadowOpaqueVS = CompileShader(path, "VSShadowOpaque", "vs_5_1");
+    auto shadowVS = CompileShader(path, "VSShadow", "vs_5_1");
+    auto shadowPS = CompileShader(path, "PSShadowMask", "ps_5_1");
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC shadow = d;
+    shadow.pRootSignature = shadowRootSig_.Get();
+    shadow.VS = { shadowOpaqueVS->GetBufferPointer(), shadowOpaqueVS->GetBufferSize() };
+    shadow.PS = {}; // opaque casters require no pixel shader
+    shadow.NumRenderTargets = 0;
+    shadow.RTVFormats[0] = DXGI_FORMAT_UNKNOWN;
+    // Render both sides to avoid missing thin/open glTF geometry.
+    shadow.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    CHECK(dev_->CreateGraphicsPipelineState(&shadow, IID_PPV_ARGS(&psoShadow_)));
+    shadow.VS = { shadowVS->GetBufferPointer(), shadowVS->GetBufferSize() };
+    shadow.PS = { shadowPS->GetBufferPointer(), shadowPS->GetBufferSize() };
+    CHECK(dev_->CreateGraphicsPipelineState(&shadow, IID_PPV_ARGS(&psoShadowMask_)));
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -628,7 +767,7 @@ void Renderer::LoadModel(const ModelData& m)
         geometryPageSlots.push_back(local);
     }
 
-    struct GpuMesh { UINT vb; UINT vertexByteOffset; D3D12_INDEX_BUFFER_VIEW ibv; UINT indexCount; XMFLOAT3 boundsCenter; };
+    struct GpuMesh { UINT vb; UINT vertexByteOffset; D3D12_INDEX_BUFFER_VIEW ibv; UINT indexCount; XMFLOAT3 boundsCenter, boundsExtent; };
     std::vector<GpuMesh> meshes;
     meshes.reserve(m.meshes.size());
     for (size_t meshIndex = 0; meshIndex < m.meshes.size(); ++meshIndex) {
@@ -644,6 +783,7 @@ void Renderer::LoadModel(const ModelData& m)
                 hi.x = std::max(hi.x, v.pos.x); hi.y = std::max(hi.y, v.pos.y); hi.z = std::max(hi.z, v.pos.z);
             }
             g.boundsCenter = { (lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f, (lo.z + hi.z) * 0.5f };
+            g.boundsExtent = { (hi.x - lo.x) * 0.5f, (hi.y - lo.y) * 0.5f, (hi.z - lo.z) * 0.5f };
         }
         {
             const UINT64 ibBytes = md.indices.size() * sizeof(uint32_t);
@@ -671,6 +811,9 @@ void Renderer::LoadModel(const ModelData& m)
         draw.world = n.world;
         const XMVECTOR worldCenter = XMVector3TransformCoord(XMLoadFloat3(&g.boundsCenter), XMLoadFloat4x4(&n.world));
         XMStoreFloat3(&draw.sortCenter, worldCenter);
+        draw.boundsExtent = TransformExtents(g.boundsExtent, XMLoadFloat4x4(&n.world));
+        draw.masked = n.material < static_cast<int>(m.materials.size()) &&
+            m.materials[static_cast<size_t>(n.material)].alphaMode == MaterialAlphaMode::Mask;
         draw.transparent = n.material < static_cast<int>(m.materials.size()) &&
             m.materials[static_cast<size_t>(n.material)].alphaMode == MaterialAlphaMode::Blend;
         draws_.push_back(draw);
@@ -697,7 +840,8 @@ void Renderer::Render(FXMMATRIX view, const XMFLOAT3& camPos)
 
     // Per-frame constants
     FrameConstants fc = {};
-    const XMMATRIX proj = XMMatrixPerspectiveFovLH(XM_PIDIV4, float(width_) / float(height_), 0.1f, 300.0f);
+    const float aspect = float(width_) / float(height_);
+    const XMMATRIX proj = XMMatrixPerspectiveFovLH(kCameraFov, aspect, kCameraNear, kCameraFar);
     XMStoreFloat4x4(&fc.viewProj, view * proj);
     fc.camPos = camPos;
     const float azimuth = XMConvertToRadians(directionalLight_.azimuthDegrees);
@@ -713,6 +857,80 @@ void Renderer::Render(FXMMATRIX view, const XMFLOAT3& camPos)
     fc.lightIntensity = directionalLight_.intensity;
     fc.lightColor = directionalLight_.color;
     fc.ambient    = 0.18f;
+    const auto& sh = shadowSettings_;
+    const bool renderShadows = sh.enabled && sh.strength > 0.0f && fc.lightIntensity > 0.0f;
+    std::vector<ShadowBounds> casterBounds;
+    CascadeBounds cascadeBounds[kMaxCascades] = {};
+    if (renderShadows) {
+        EnsureShadowMaps();
+        fc.shadowCascadeCount = shadowCascadeCount_;
+        fc.shadowFilterMode = static_cast<uint32_t>(sh.filterMode);
+        fc.shadowParams = { 1.0f / float(shadowResolution_), sh.depthBias, sh.slopeBias, sh.strength };
+        fc.shadowBlend = sh.cascadeBlend;
+        fc.shadowFade = sh.distanceFade;
+
+        // Fixed orientation in world space, stable sphere fit, texel-snapped XY.
+        const XMVECTOR light = XMLoadFloat3(&fc.lightDir);
+        const XMVECTOR up = fabsf(XMVectorGetY(light)) > 0.98f ? XMVectorSet(0,0,1,0) : XMVectorSet(0,1,0,0);
+        const XMMATRIX lightView = XMMatrixLookToLH(XMVectorZero(), light, up);
+        const XMMATRIX invView = XMMatrixInverse(nullptr, view);
+        casterBounds.reserve(draws_.size());
+        for (const Draw& d : draws_) {
+            ShadowBounds b;
+            XMStoreFloat3(&b.center, XMVector3TransformCoord(XMLoadFloat3(&d.sortCenter), lightView));
+            b.extent = TransformExtents(d.boundsExtent, lightView);
+            casterBounds.push_back(b);
+        }
+        float splits[kMaxCascades] = {};
+        float depthPerTexel[kMaxCascades] = {};
+        const float tanHalf = tanf(kCameraFov * 0.5f);
+        for (UINT c = 0; c < shadowCascadeCount_; ++c) {
+            const float p = float(c + 1) / float(shadowCascadeCount_);
+            const float uniform = kCameraNear + (sh.distance - kCameraNear) * p;
+            const float logarithmic = kCameraNear * powf(sh.distance / kCameraNear, p);
+            const float farZ = c + 1 == shadowCascadeCount_ ? sh.distance : uniform + (logarithmic - uniform) * sh.splitLambda;
+            splits[c] = farZ;
+            const float prev = c ? splits[c - 1] : kCameraNear;
+            const float prevPrev = c > 1 ? splits[c - 2] : kCameraNear;
+            // Next cascade overlaps the previous split's blend region.
+            const float nearZ = c ? prev - (prev - prevPrev) * sh.cascadeBlend : kCameraNear;
+            const float mid = (nearZ + farZ) * 0.5f;
+            const float halfZ = (farZ - nearZ) * 0.5f;
+            const float halfY = farZ * tanHalf;
+            const float halfX = halfY * aspect;
+            float radius = sqrtf(halfZ*halfZ + halfX*halfX + halfY*halfY);
+            // Guard against PCF border sampling and the sub-texel snap displacement.
+            radius *= float(shadowResolution_) / float(shadowResolution_ - 8);
+            radius = ceilf(radius * 16.0f) / 16.0f;
+            const float texel = 2.0f * radius / float(shadowResolution_);
+            const XMVECTOR centerWorld = XMVector3TransformCoord(XMVectorSet(0,0,mid,1), invView);
+            XMFLOAT3 center;
+            XMStoreFloat3(&center, XMVector3TransformCoord(centerWorld, lightView));
+            CascadeBounds& b = cascadeBounds[c];
+            b.x = roundf(center.x / texel) * texel;
+            b.y = roundf(center.y / texel) * texel;
+            b.radius = radius;
+            b.minZ = center.z - radius;
+            b.maxZ = center.z + radius;
+            // Include upstream casters outside the camera frustum if their light-space
+            // XY bounds overlap this cascade. Geometry behind every receiver cannot cast.
+            for (size_t i = 0; i < draws_.size(); ++i) {
+                if (draws_[i].transparent) continue;
+                const auto& cb = casterBounds[i];
+                if (OverlapsXY(cb, b) && cb.center.z - cb.extent.z <= b.maxZ)
+                    b.minZ = std::min(b.minZ, cb.center.z - cb.extent.z);
+            }
+            b.minZ -= 1.0f;
+            b.maxZ += 1.0f;
+            const float span = b.maxZ - b.minZ;
+            const XMMATRIX shadowView = lightView * XMMatrixTranslation(-b.x, -b.y, -b.minZ);
+            const XMMATRIX shadowProj = XMMatrixOrthographicLH(2.0f*radius, 2.0f*radius, 0.0f, span);
+            XMStoreFloat4x4(&fc.shadowMatrices[c], shadowView * shadowProj);
+            depthPerTexel[c] = texel / span;
+        }
+        fc.shadowSplits = { splits[0], splits[1], splits[2], splits[3] };
+        fc.shadowDepthPerTexel = { depthPerTexel[0], depthPerTexel[1], depthPerTexel[2], depthPerTexel[3] };
+    }
     std::memcpy(f.cbPtr, &fc, sizeof(fc));
 
     CHECK(f.alloc->Reset());
@@ -720,7 +938,59 @@ void Renderer::Render(FXMMATRIX view, const XMFLOAT3& camPos)
 
     ID3D12DescriptorHeap* heaps[] = { srvHeap_.Get() };
     cmd_->SetDescriptorHeaps(1, heaps);
+    // Bind common geometry/material resources for either root signature.
+    auto bindCommon = [&]() {
+        cmd_->SetGraphicsRootConstantBufferView(1, f.cb->GetGPUVirtualAddress());
+        cmd_->SetGraphicsRootShaderResourceView(2, materialBuf_->GetGPUVirtualAddress());
+        auto gpu = srvHeap_->GetGPUDescriptorHandleForHeapStart();
+        cmd_->SetGraphicsRootDescriptorTable(3, gpu);
+        gpu.ptr += UINT64(kMaxTextures) * srvInc_;
+        cmd_->SetGraphicsRootDescriptorTable(4, gpu);
+    };
+    auto drawOne = [&](const Draw& d, UINT cascade) {
+        const UINT ids[4] = { d.vb, d.vertexByteOffset, d.material, cascade };
+        cmd_->SetGraphicsRoot32BitConstants(0, 16, &d.world, 0);
+        cmd_->SetGraphicsRoot32BitConstants(0, 4, ids, 16);
+        cmd_->IASetIndexBuffer(&d.ibv);
+        cmd_->DrawIndexedInstanced(d.indexCount, 1, 0, 0, 0);
+    };
+    cmd_->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    if (renderShadows) {
+        auto toDepth = Transition(shadowMap_.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        cmd_->ResourceBarrier(1, &toDepth);
+        cmd_->SetGraphicsRootSignature(shadowRootSig_.Get());
+        bindCommon();
+        D3D12_VIEWPORT shadowVP = { 0, 0, float(shadowResolution_), float(shadowResolution_), 0.0f, 1.0f };
+        D3D12_RECT shadowSC = { 0, 0, LONG(shadowResolution_), LONG(shadowResolution_) };
+        cmd_->RSSetViewports(1, &shadowVP);
+        cmd_->RSSetScissorRects(1, &shadowSC);
+        for (UINT c = 0; c < shadowCascadeCount_; ++c) {
+            auto dsv = ShadowDsv(c);
+            cmd_->OMSetRenderTargets(0, nullptr, FALSE, &dsv);
+            cmd_->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+            // Opaque first, then alpha-mask; skip BLEND (no binary glass shadows).
+            for (int mask = 0; mask < 2; ++mask) {
+                cmd_->SetPipelineState(mask ? psoShadowMask_.Get() : psoShadow_.Get());
+                for (size_t i = 0; i < draws_.size(); ++i) {
+                    const Draw& d = draws_[i];
+                    const auto& cb = casterBounds[i];
+                    const auto& b = cascadeBounds[c];
+                    if (d.transparent || d.masked != (mask != 0) || !OverlapsXY(cb, b) ||
+                        cb.center.z - cb.extent.z > b.maxZ || cb.center.z + cb.extent.z < b.minZ) continue;
+                    drawOne(d, c);
+                }
+            }
+        }
+        cmd_->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
+        auto toRead = Transition(shadowMap_.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        cmd_->ResourceBarrier(1, &toRead);
+    }
     cmd_->SetGraphicsRootSignature(rootSig_.Get());
+    cmd_->SetPipelineState(pso_.Get());
+    bindCommon();
+    auto shadowGpu = srvHeap_->GetGPUDescriptorHandleForHeapStart();
+    shadowGpu.ptr += UINT64(kShadowSlot) * srvInc_;
+    cmd_->SetGraphicsRootDescriptorTable(5, shadowGpu);
 
     D3D12_VIEWPORT vp = { 0, 0, float(width_), float(height_), 0.0f, 1.0f };
     D3D12_RECT     sc = { 0, 0, (LONG)width_, (LONG)height_ };
@@ -738,27 +1008,9 @@ void Renderer::Render(FXMMATRIX view, const XMFLOAT3& camPos)
     cmd_->ClearRenderTargetView(rtv, clear, 0, nullptr);
     cmd_->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
 
-    cmd_->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-
-    // Bound once for the whole frame - draws only change 20 root constants.
-    cmd_->SetGraphicsRootConstantBufferView(1, f.cb->GetGPUVirtualAddress());
-    cmd_->SetGraphicsRootShaderResourceView(2, materialBuf_->GetGPUVirtualAddress());
-    D3D12_GPU_DESCRIPTOR_HANDLE gpu = srvHeap_->GetGPUDescriptorHandleForHeapStart();
-    cmd_->SetGraphicsRootDescriptorTable(3, gpu);
-    gpu.ptr += UINT64(kMaxTextures) * srvInc_;
-    cmd_->SetGraphicsRootDescriptorTable(4, gpu);
-
-    auto drawOne = [&](const Draw& d) {
-        const UINT ids[4] = { d.vb, d.vertexByteOffset, d.material, 0 };
-        cmd_->SetGraphicsRoot32BitConstants(0, 16, &d.world, 0);
-        cmd_->SetGraphicsRoot32BitConstants(0, 4, ids, 16);
-        cmd_->IASetIndexBuffer(&d.ibv);
-        cmd_->DrawIndexedInstanced(d.indexCount, 1, 0, 0, 0); // SV_VertexID == index value
-    };
-
     // OPAQUE and MASK first: normal depth writes preserve early-Z and MASK uses clip().
     for (const Draw& d : draws_) {
-        if (!d.transparent) drawOne(d);
+        if (!d.transparent) drawOne(d, 0);
     }
 
     // BLEND last, sorted back-to-front in view space. Depth testing remains on,
@@ -777,7 +1029,7 @@ void Renderer::Render(FXMMATRIX view, const XMFLOAT3& camPos)
         std::stable_sort(transparent.begin(), transparent.end(),
             [](const auto& a, const auto& b) { return a.first > b.first; });
         cmd_->SetPipelineState(psoBlend_.Get());
-        for (const auto& item : transparent) drawOne(*item.second);
+        for (const auto& item : transparent) drawOne(*item.second, 0);
     }
 
     // UI pass: drawn on top, into the UNORM view of the same back buffer, no depth.
@@ -842,7 +1094,7 @@ void Renderer::InitImGui(HWND hwnd)
 
     ImGui_ImplWin32_Init(hwnd);
 
-    // ImGui's font texture lives in the last slot of our shader-visible heap (after the bindless ranges).
+    // ImGui's font texture has its own slot after the bindless ranges, before the shadow SRV.
     D3D12_CPU_DESCRIPTOR_HANDLE cpu = SrvCpu(kImGuiSlot);
     D3D12_GPU_DESCRIPTOR_HANDLE gpu = srvHeap_->GetGPUDescriptorHandleForHeapStart();
     gpu.ptr += UINT64(kImGuiSlot) * srvInc_;

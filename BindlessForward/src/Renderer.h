@@ -13,6 +13,22 @@ struct DirectionalLightSettings
     DirectX::XMFLOAT3 color = { 1.0f, 0.96f, 0.88f };
 };
 
+// Directional cascaded shadow maps. Bias values are receiver-side, in shadow texels.
+struct ShadowSettings
+{
+    bool enabled = true;
+    int resolution = 1024;
+    int cascadeCount = 3;
+    int filterMode = 2; // 0 = point, 1 = hardware 2x2, 2 = hardware 6x6 tent
+    float distance = 80.0f;
+    float splitLambda = 0.65f;
+    float cascadeBlend = 0.10f;
+    float distanceFade = 0.10f;
+    float depthBias = 0.6f;
+    float slopeBias = 1.5f;
+    float strength = 1.0f;
+};
+
 // Minimal D3D12 forward renderer.
 //
 // Bindless layout (one shader-visible CBV/SRV/UAV heap):
@@ -34,6 +50,7 @@ public:
     void BeginUI();                         // starts an ImGui frame; build UI after this, then call Render()
     void Resize(UINT width, UINT height);
     void SetDirectionalLight(const DirectionalLightSettings& settings);
+    void SetShadows(const ShadowSettings& settings);
     void Render(DirectX::FXMMATRIX view, const DirectX::XMFLOAT3& camPos);
 
     void SetVSync(bool on) { vsync_ = on; }
@@ -45,7 +62,9 @@ public:
     // Descriptor slots now represent geometry pages, not individual glTF primitives.
     // At 256 MiB/page this supports up to 64 GiB of packed vertex data with 256 slots.
     static constexpr UINT kMaxBuffers  = 256;
-    static constexpr UINT kImGuiSlot   = kMaxTextures + kMaxBuffers; // one extra heap slot for ImGui's font texture
+    static constexpr UINT kImGuiSlot   = kMaxTextures + kMaxBuffers;
+    static constexpr UINT kShadowSlot  = kImGuiSlot + 1;
+    static constexpr UINT kMaxCascades = 4;
 
 private:
     struct Frame
@@ -61,12 +80,16 @@ private:
         D3D12_INDEX_BUFFER_VIEW   ibv;                                          // per-mesh IB for the post-transform cache
         DirectX::XMFLOAT4X4       world;
         DirectX::XMFLOAT3         sortCenter; // world-space mesh bounds center for BLEND sorting
+        DirectX::XMFLOAT3         boundsExtent; // world AABB half extent
         bool                      transparent = false;
+        bool                      masked = false;
     };
     using Uploads = std::vector<ComPtr<ID3D12Resource>>;
 
     void CreateSizeDependent();
     void CreatePipeline();
+    void EnsureShadowMaps();
+    D3D12_CPU_DESCRIPTOR_HANDLE ShadowDsv(UINT cascade) const;
     void ClearBindlessSlots();
     void WaitIdle();
 
@@ -82,6 +105,9 @@ private:
     bool imguiReady_ = false;
     bool uiBegun_    = false;
     DirectionalLightSettings directionalLight_{};
+    ShadowSettings shadowSettings_{};
+    UINT shadowResolution_ = 0, shadowCascadeCount_ = 0;
+    UINT dsvInc_ = 0;
 
     ComPtr<IDXGIFactory6>              factory_;
     ComPtr<ID3D12Device>               dev_;
@@ -90,13 +116,14 @@ private:
     ComPtr<ID3D12DescriptorHeap>       rtvHeap_, dsvHeap_, srvHeap_;
     UINT                               rtvInc_ = 0, srvInc_ = 0;
     ComPtr<ID3D12Resource>             backBuffers_[kFrames];
-    ComPtr<ID3D12Resource>             depth_;
+    ComPtr<ID3D12Resource>             depth_, shadowMap_;
     Frame                              frames_[kFrames];
     ComPtr<ID3D12GraphicsCommandList>  cmd_;
     ComPtr<ID3D12Fence>                fence_;
     UINT64                             fenceValue_ = 0;
     HANDLE                             fenceEvent_ = nullptr;
-    ComPtr<ID3D12RootSignature>        rootSig_;
+    ComPtr<ID3D12RootSignature>        rootSig_, shadowRootSig_;
+    ComPtr<ID3D12PipelineState>        psoShadow_, psoShadowMask_;
     ComPtr<ID3D12PipelineState>        pso_;      // opaque + mask
     ComPtr<ID3D12PipelineState>        psoBlend_; // alpha blended, depth test on / depth writes off
 

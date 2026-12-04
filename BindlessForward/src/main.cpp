@@ -45,6 +45,7 @@ std::string g_sceneName     = "Demo scene";
 std::string g_status;                 // last error shown in the UI
 size_t      g_triangles = 0, g_draws = 0;
 DirectionalLightSettings g_directionalLight{};
+ShadowSettings g_shadows{};
 
 float g_frameMs[120] = {};
 int   g_frameOffset  = 0;
@@ -153,7 +154,30 @@ void DrawUI()
             ImGui::SliderFloat("Intensity", &g_directionalLight.intensity, 0.0f, 20.0f, "%.2f");
             ImGui::ColorEdit3("Color (linear)", &g_directionalLight.color.x);
             if (ImGui::Button("Reset light")) g_directionalLight = DirectionalLightSettings{};
-            ImGui::TextDisabled("Shadows: not implemented yet");
+            if (ImGui::TreeNodeEx("Shadows", ImGuiTreeNodeFlags_DefaultOpen)) {
+                ImGui::Checkbox("Cast shadows", &g_shadows.enabled);
+                const int resolutions[] = { 512, 1024, 2048, 4096 };
+                const char* resolutionNames[] = { "512", "1024", "2048", "4096" };
+                int resolutionIndex = 0;
+                for (int i = 0; i < 4; ++i)
+                    if (g_shadows.resolution == resolutions[i]) resolutionIndex = i;
+                if (ImGui::Combo("Resolution / cascade", &resolutionIndex, resolutionNames, 4))
+                    g_shadows.resolution = resolutions[resolutionIndex];
+                ImGui::SliderInt("Cascades", &g_shadows.cascadeCount, 1, 4);
+                const char* filters[] = { "Point comparison", "Hardware PCF 2x2", "Hardware PCF 6x6 tent (9 taps)" };
+                ImGui::Combo("Filtering", &g_shadows.filterMode, filters, 3);
+                ImGui::SliderFloat("Shadow distance", &g_shadows.distance, 1.0f, 300.0f, "%.1f");
+                ImGui::SliderFloat("Split lambda", &g_shadows.splitLambda, 0.0f, 1.0f, "%.2f");
+                ImGui::SliderFloat("Cascade blend", &g_shadows.cascadeBlend, 0.0f, 0.30f, "%.2f");
+                ImGui::SliderFloat("Distance fade", &g_shadows.distanceFade, 0.0f, 0.50f, "%.2f");
+                ImGui::SliderFloat("Depth bias (texels)", &g_shadows.depthBias, 0.0f, 5.0f, "%.2f");
+                ImGui::SliderFloat("Slope bias (texels)", &g_shadows.slopeBias, 0.0f, 8.0f, "%.2f");
+                ImGui::SliderFloat("Shadow strength", &g_shadows.strength, 0.0f, 1.0f, "%.2f");
+                float mib = float(g_shadows.resolution) * float(g_shadows.resolution) * float(g_shadows.cascadeCount) * 4.0f / (1024.0f * 1024.0f);
+                ImGui::Text("Depth data: %.1f MiB (before overhead)", mib);
+                if (ImGui::Button("Reset shadows")) g_shadows = ShadowSettings{};
+                ImGui::TreePop();
+            }
         }
 
         if (!g_status.empty()) {
@@ -299,6 +323,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow)
                 g_renderer.BeginUI();
                 DrawUI();
                 g_renderer.SetDirectionalLight(g_directionalLight);
+                g_renderer.SetShadows(g_shadows);
                 const XMVECTOR eye = XMLoadFloat3(&g_cam.pos);
                 g_renderer.Render(XMMatrixLookToLH(eye, g_cam.Forward(), XMVectorSet(0, 1, 0, 0)), g_cam.pos);
             } else {

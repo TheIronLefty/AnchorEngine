@@ -218,6 +218,24 @@ void DrawUI()
             ImGui::Checkbox("Fast AO upsampler", &g_solidAngle.fastUpsampler);
             ImGui::Checkbox("Full compute AO", &g_solidAngle.fullCompute);
             ImGui::Checkbox("Async compute AO (experimental)", &g_solidAngle.asyncCompute);
+            ImGui::Checkbox("Depth prepass + async shadow/opaque overlap", &g_solidAngle.depthPrepass);
+            const bool prepassActive =
+                g_solidAngle.depthPrepass &&
+                g_solidAngle.enabled &&
+                g_solidAngle.fullCompute &&
+                g_solidAngle.computeDenoiser &&
+                g_solidAngle.asyncCompute &&
+                g_renderer.SupportsFullComputeAO() &&
+                g_renderer.SupportsAsyncAO();
+
+            ImGui::TextColored(
+                prepassActive
+                ? ImVec4(0.3f, 1.0f, 0.3f, 1.0f)
+                : ImVec4(1.0f, 0.4f, 0.3f, 1.0f),
+                prepassActive
+                ? "Depth prepass: ACTIVE"
+                : "Depth prepass: INACTIVE"
+            );
             if (!g_renderer.SupportsAsyncAO()) ImGui::TextDisabled("Dedicated AO compute queue unavailable");
             else if (!g_solidAngle.fullCompute || !g_solidAngle.computeDenoiser) ImGui::TextDisabled("Async AO requires full compute and compute denoiser");
             if (!g_renderer.SupportsFullComputeAO()) ImGui::TextDisabled("Typed HDR UAV load/store unavailable: mixed AO path");

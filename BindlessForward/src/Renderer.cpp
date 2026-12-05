@@ -331,8 +331,9 @@ void Renderer::Init(HWND hwnd, UINT w, UINT h)
                 CHECK(list->Close());
                 list->SetName(name);
             };
-            makeList(D3D12_COMMAND_LIST_TYPE_COMPUTE, f.aoAlloc.Get(), f.aoPrepareCmd, L"AO all compute passes");
+            makeList(D3D12_COMMAND_LIST_TYPE_COMPUTE, f.aoAlloc.Get(), f.aoPrepareCmd, L"AO async compute");
             makeList(D3D12_COMMAND_LIST_TYPE_DIRECT, f.alloc.Get(), f.aoPostCmd, L"Graphics after async AO");
+            makeList(D3D12_COMMAND_LIST_TYPE_DIRECT, f.alloc.Get(), f.aoSkyCmd, L"Shadows and opaque during AO");
         }
     }
     CHECK(dev_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, frames_[0].alloc.Get(), nullptr, IID_PPV_ARGS(&cmd_)));
@@ -635,6 +636,27 @@ void Renderer::CreatePipeline()
     d.DSVFormat              = DXGI_FORMAT_D32_FLOAT;
     d.SampleDesc.Count       = 1;
     CHECK(dev_->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pso_)));
+
+    // Camera depth prepass: match forward culling, viewport, and depth format.
+    auto depthVS = CompileShader(path, "VSDepthOpaque", "vs_5_1");
+    auto depthMaskVS = CompileShader(path, "VSDepthMask", "vs_5_1");
+    auto depthMaskPS = CompileShader(path, "PSShadowMask", "ps_5_1");
+    auto equalPS = CompileShader(path, "PSMainPrepass", "ps_5_1");
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pre = d;
+    pre.pRootSignature = shadowRootSig_.Get();
+    pre.NumRenderTargets = 0;
+    pre.RTVFormats[0] = DXGI_FORMAT_UNKNOWN;
+    pre.VS = { depthVS->GetBufferPointer(), depthVS->GetBufferSize() };
+    pre.PS = {};
+    CHECK(dev_->CreateGraphicsPipelineState(&pre, IID_PPV_ARGS(&psoDepthPrepass_)));
+    pre.VS = { depthMaskVS->GetBufferPointer(), depthMaskVS->GetBufferSize() };
+    pre.PS = { depthMaskPS->GetBufferPointer(), depthMaskPS->GetBufferSize() };
+    CHECK(dev_->CreateGraphicsPipelineState(&pre, IID_PPV_ARGS(&psoDepthMaskPrepass_)));
+    auto equal = d;
+    equal.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+    equal.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_EQUAL;
+    equal.PS = { equalPS->GetBufferPointer(), equalPS->GetBufferSize() };
+    CHECK(dev_->CreateGraphicsPipelineState(&equal, IID_PPV_ARGS(&psoOpaqueEqual_)));
 
     // Sky is rendered after opaque geometry, only at untouched far-depth pixels.
     auto skyVS = CompileShader(path, "VSSky", "vs_5_1");
@@ -1327,6 +1349,151 @@ void Renderer::Render(FXMMATRIX view, const XMFLOAT3& camPos)
         cmd_->DrawIndexedInstanced(d.indexCount, 1, 0, 0, 0);
     };
     cmd_->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    const bool prepassAO = solidAngle_.depthPrepass && solidAngle_.enabled &&
+        solidAngle_.fullCompute && solidAngle_.computeDenoiser && aoFullComputeSupported_ &&
+        solidAngle_.asyncCompute && aoQueue_;
+
+    const auto combinedDepthRead = D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    auto readOnlyDsv = dsvHeap_->GetCPUDescriptorHandleForHeapStart();
+    readOnlyDsv.ptr += SIZE_T(1 + kMaxCascades) * dsvInc_;
+    UINT64 earlyAOReady = 0;
+    std::vector<std::pair<float, const Draw*>> visibleOpaque;
+    const float constants[16] = {
+        float(width_), float(height_), tanHalfFov * aspect, tanHalfFov,
+        kCameraNear, kCameraFar, ClampFloat(solidAngle_.radius, 0.05f, 10.0f), ClampFloat(solidAngle_.power, 0.1f, 4.0f),
+        ClampFloat(solidAngle_.strength, 0.0f, 1.0f), ClampFloat(solidAngle_.fadeDistance, 1.0f, kCameraFar),
+        float(std::max(0, std::min(2, solidAngle_.quality))), float(std::max(0, std::min(5, solidAngle_.filterRadius))),
+        float(solidAngle_.distanceScale), float(solidAngle_.debugMode), 0.0f, float(solidAngle_.fastUpsampler)
+    };
+    auto submitList = [&](ID3D12CommandQueue* q, ID3D12GraphicsCommandList* list) {
+        CHECK(list->Close());
+        ID3D12CommandList* lists[] = { list };
+        q->ExecuteCommandLists(1, lists);
+    };
+    if (prepassAO) {
+
+        // Conservative camera frustum culling from world AABBs (D3D clip z in [0,w]).
+        const XMMATRIX vpMatrix = view * proj;
+        XMFLOAT4X4 m;
+        XMStoreFloat4x4(&m, vpMatrix);
+        const auto col = [&](int c) { return XMVectorSet(m.m[0][c], m.m[1][c], m.m[2][c], m.m[3][c]); };
+        const XMVECTOR x = col(0), y = col(1), z = col(2), w = col(3);
+        const XMVECTOR planes[] = { XMVectorAdd(w,x), XMVectorSubtract(w,x),
+            XMVectorAdd(w,y), XMVectorSubtract(w,y), z, XMVectorSubtract(w,z) };
+        visibleOpaque.reserve(draws_.size());
+        const XMVECTOR viewZ = XMVectorSet(XMVectorGetZ(view.r[0]), XMVectorGetZ(view.r[1]), XMVectorGetZ(view.r[2]), 0);
+        for (const Draw& d : draws_) {
+            if (d.transparent) continue;
+            const XMVECTOR center = XMVectorSetW(XMLoadFloat3(&d.sortCenter), 1.0f);
+            const XMVECTOR extent = XMLoadFloat3(&d.boundsExtent);
+            bool outside = false;
+            for (const XMVECTOR plane : planes) {
+                const float dist = XMVectorGetX(XMVector4Dot(plane, center));
+                const float radius = XMVectorGetX(XMVector3Dot(XMVectorAbs(plane), extent));
+                // Small conservative tolerance for bounds touching a clip plane.
+                if (dist + radius < -1e-4f * (1.0f + fabsf(dist) + radius)) { outside = true; break; }
+            }
+            if (outside) continue;
+            const float nearZ = XMVectorGetZ(XMVector3TransformCoord(center, view)) -
+                XMVectorGetX(XMVector3Dot(XMVectorAbs(viewZ), extent));
+            visibleOpaque.emplace_back(nearZ, &d);
+        }
+        std::stable_sort(visibleOpaque.begin(), visibleOpaque.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        {
+            GpuEvent event(cmd_.Get(), "Camera depth prepass", kGraphicsEvent);
+            const D3D12_VIEWPORT depthVP = {0, 0, float(width_), float(height_), 0, 1};
+            const D3D12_RECT depthSC = {0, 0, LONG(width_), LONG(height_)};
+            auto writeDsv = dsvHeap_->GetCPUDescriptorHandleForHeapStart();
+            cmd_->RSSetViewports(1, &depthVP);
+            cmd_->RSSetScissorRects(1, &depthSC);
+            cmd_->OMSetRenderTargets(0, nullptr, FALSE, &writeDsv);
+            cmd_->ClearDepthStencilView(writeDsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+            cmd_->SetGraphicsRootSignature(shadowRootSig_.Get());
+            bindCommon();
+            for (int mask = 0; mask < 2; ++mask) {
+                GpuEvent phase(cmd_.Get(), mask ? "Depth / Alpha mask" : "Depth / Position only", kGraphicsEvent);
+                cmd_->SetPipelineState(mask ? psoDepthMaskPrepass_.Get() : psoDepthPrepass_.Get());
+                for (const auto& item : visibleOpaque)
+                    if (item.second->masked == (mask != 0)) drawOne(*item.second, 0);
+            }
+            cmd_->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
+        }
+        const auto ps = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        const auto cs = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        const auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        D3D12_RESOURCE_BARRIER release[] = {
+            Transition(depth_.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, combinedDepthRead),
+            Transition(aoLinear_.Get(), ps, cs), Transition(aoRaw_.Get(), ps, cs), Transition(aoFiltered_.Get(), ps, cs)
+        };
+        cmd_->ResourceBarrier(4, release);
+        submitList(queue_.Get(), cmd_.Get());
+        const UINT64 depthReady = ++fenceValue_;
+        CHECK(queue_->Signal(fence_.Get(), depthReady));
+        CHECK(aoQueue_->Wait(fence_.Get(), depthReady));
+        CHECK(f.aoAlloc->Reset());
+        CHECK(f.aoPrepareCmd->Reset(f.aoAlloc.Get(), nullptr));
+        ID3D12GraphicsCommandList* workCmd = f.aoPrepareCmd.Get();
+        workCmd->SetDescriptorHeaps(1, heaps);
+        const UINT aw = (width_ + 3) & ~3u, ah = (height_ + 3) & ~3u;
+        const auto aoRest = cs;
+        const UINT hw = (width_ + 1) / 2, hh = (height_ + 1) / 2;
+        const UINT paw = (hw + 3) & ~3u, pah = (hh + 3) & ~3u;
+        auto change = [&](ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
+            auto b = Transition(resource, before, after);
+            workCmd->ResourceBarrier(1, &b);
+        };
+        auto bind = [&](UINT root, UINT slot) {
+            auto gpu = srvHeap_->GetGPUDescriptorHandleForHeapStart();
+            gpu.ptr += UINT64(slot) * srvInc_;
+            workCmd->SetComputeRootDescriptorTable(root, gpu);
+        };
+        auto dispatch = [&](const char* name, ID3D12PipelineState* pso, UINT w, UINT h) {
+            GpuEvent event(workCmd, name, kAOEvent);
+            workCmd->SetPipelineState(pso);
+            workCmd->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
+        };
+        workCmd->SetComputeRootSignature(aoComputeRoot_.Get());
+        workCmd->SetComputeRoot32BitConstants(4, 16, constants, 0);
+        // Depth prep (full padded atlas).
+        change(aoLinear_.Get(), aoRest, uav);
+        bind(5, kDepthSlot); // t0
+        bind(7, kAOLinearUavSlot); // u2
+        dispatch("AO / Depth preparation", aoDepthComputePSO_.Get(), aw, ah);
+        change(aoLinear_.Get(), uav, cs);
+        // Horizon evaluation (half padded atlas).
+        change(aoRaw_.Get(), aoRest, uav);
+        bind(0, kAOLinearSlot); // t1
+        bind(3, kAORawUavSlot); // u0
+        dispatch("AO / Solid angle", aoAngleComputePSO_.Get(), paw, pah);
+        change(aoRaw_.Get(), uav, cs);
+        // Same two shared-memory denoiser dispatches as the mixed path.
+        if (solidAngle_.debugMode != 2) {
+            change(aoFiltered_.Get(), aoRest, uav);
+            bind(1, kAORawSlot);
+            bind(2, kAORawSlot);
+            bind(3, kAOFilteredUavSlot);
+            dispatch("AO / Horizontal compute filter", aoComputePSO_.Get(), hw, hh);
+            change(aoFiltered_.Get(), uav, cs);
+            change(aoRaw_.Get(), cs, uav);
+            bind(1, kAOFilteredSlot);
+            bind(2, kAOFilteredSlot);
+            bind(3, kAORawUavSlot);
+            const float vertical = 1.0f;
+            workCmd->SetComputeRoot32BitConstants(4, 1, &vertical, 14);
+            dispatch("AO / Vertical compute filter", aoComputePSO_.Get(), hw, hh);
+            change(aoRaw_.Get(), uav, cs);
+        }
+
+        submitList(aoQueue_.Get(), workCmd);
+        earlyAOReady = ++aoFenceValue_;
+        CHECK(aoQueue_->Signal(aoFence_.Get(), earlyAOReady));
+        // Submit AO before recording shadows/opaque: no CPU-side wait.
+        cmd_.Swap(f.aoSkyCmd);
+        CHECK(cmd_->Reset(f.alloc.Get(), nullptr));
+        cmd_->SetDescriptorHeaps(1, heaps);
+        cmd_->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+    }
     if (shadowUpdates_ != 0) {
         GpuEvent event(cmd_.Get(), "Shadow maps", kGraphicsEvent);
         auto toDepth = Transition(shadowMap_.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE);
@@ -1363,7 +1530,7 @@ void Renderer::Render(FXMMATRIX view, const XMFLOAT3& camPos)
         cmd_->ResourceBarrier(1, &toRead);
     }
     cmd_->SetGraphicsRootSignature(rootSig_.Get());
-    cmd_->SetPipelineState(pso_.Get());
+    cmd_->SetPipelineState(prepassAO ? psoOpaqueEqual_.Get() : pso_.Get());
     bindCommon();
     auto shadowGpu = srvHeap_->GetGPUDescriptorHandleForHeapStart();
     shadowGpu.ptr += UINT64(kShadowSlot) * srvInc_;
@@ -1380,22 +1547,67 @@ void Renderer::Render(FXMMATRIX view, const XMFLOAT3& camPos)
     D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtvHeap_->GetCPUDescriptorHandleForHeapStart();
     rtv.ptr += SIZE_T(kFrames * 2) * rtvInc_;
     D3D12_CPU_DESCRIPTOR_HANDLE dsv = dsvHeap_->GetCPUDescriptorHandleForHeapStart();
-    cmd_->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
+    cmd_->OMSetRenderTargets(1, &rtv, FALSE, prepassAO ? &readOnlyDsv : &dsv);
     const float clear[4] = { 0.04f, 0.06f, 0.09f, 1.0f };
     cmd_->ClearRenderTargetView(rtv, clear, 0, nullptr);
-    cmd_->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+    if (!prepassAO) cmd_->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
 
     // OPAQUE and MASK first: normal depth writes preserve early-Z and MASK uses clip().
     {
         GpuEvent event(cmd_.Get(), "Opaque + alpha mask", kGraphicsEvent);
-        for (const Draw& d : draws_) {
-            if (!d.transparent) drawOne(d, 0);
+        if (prepassAO) {
+            for (const auto& item : visibleOpaque) drawOne(*item.second, 0);
+        } else {
+            for (const Draw& d : draws_) if (!d.transparent) drawOne(d, 0);
         }
     }
 
     bool asyncAO = false;
     // Solid-angle visibility from opaque depth, before glass.
-    if (solidAngle_.enabled) {
+    if (prepassAO) {
+        cmd_->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
+        submitList(queue_.Get(), cmd_.Get());
+        CHECK(queue_->Wait(aoFence_.Get(), earlyAOReady));
+        cmd_.Swap(f.aoPostCmd);
+        CHECK(cmd_->Reset(f.alloc.Get(), nullptr));
+        cmd_->SetDescriptorHeaps(1, heaps);
+        cmd_->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        const auto cs = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        const auto ps = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        const auto rt = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        const auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        auto toUav = Transition(hdrScene_.Get(), rt, uav);
+        cmd_->ResourceBarrier(1, &toUav);
+        cmd_->SetComputeRootSignature(aoComputeRoot_.Get());
+        cmd_->SetComputeRoot32BitConstants(4, 16, constants, 0);
+        auto bind = [&](UINT root, UINT slot) {
+            auto gpu = srvHeap_->GetGPUDescriptorHandleForHeapStart();
+            gpu.ptr += UINT64(slot) * srvInc_;
+            cmd_->SetComputeRootDescriptorTable(root, gpu);
+        };
+        bind(0, kAOLinearSlot);
+        bind(1, kAORawSlot);
+        bind(2, kAORawSlot);
+        bind(hdrFormat_ == DXGI_FORMAT_R11G11B10_FLOAT ? 6 : 8, kAOHdrUavSlot);
+        {
+            GpuEvent event(cmd_.Get(), "AO / Upsample + HDR composite (direct compute)", kAOEvent);
+            cmd_->SetPipelineState(aoCompositeComputePSO_.Get());
+            cmd_->Dispatch((width_ + 7) / 8, (height_ + 7) / 8, 1);
+        }
+        D3D12_RESOURCE_BARRIER restore[] = {
+            Transition(hdrScene_.Get(), uav, rt), Transition(aoLinear_.Get(), cs, ps),
+            Transition(aoRaw_.Get(), cs, ps), Transition(aoFiltered_.Get(), cs, ps),
+            Transition(depth_.Get(), combinedDepthRead, D3D12_RESOURCE_STATE_DEPTH_WRITE)
+        };
+        cmd_->ResourceBarrier(5, restore);
+        cmd_->RSSetViewports(1, &vp);
+        cmd_->RSSetScissorRects(1, &sc);
+        cmd_->SetGraphicsRootSignature(rootSig_.Get());
+        bindCommon();
+        cmd_->SetGraphicsRootDescriptorTable(5, shadowGpu);
+        cmd_->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
+
+    } else if (solidAngle_.enabled) {
         cmd_->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
         const bool fullCompute = solidAngle_.fullCompute && solidAngle_.computeDenoiser && aoFullComputeSupported_;
         asyncAO = fullCompute && solidAngle_.asyncCompute && aoQueue_;
@@ -1725,7 +1937,10 @@ void Renderer::Render(FXMMATRIX view, const XMFLOAT3& camPos)
 
     ID3D12CommandList* lists[] = { cmd_.Get() };
     queue_->ExecuteCommandLists(1, lists);
-    if (asyncAO) cmd_.Swap(f.aoPostCmd); // restore the ordinary direct list
+    if (prepassAO) {
+        cmd_.Swap(f.aoPostCmd);
+        cmd_.Swap(f.aoSkyCmd);
+    } else if (asyncAO) cmd_.Swap(f.aoPostCmd); // restore the ordinary direct list
     CHECK(swap_->Present(vsync_ ? 1 : 0, (!vsync_ && tearing_) ? DXGI_PRESENT_ALLOW_TEARING : 0));
 
     CHECK(queue_->Signal(fence_.Get(), ++fenceValue_));

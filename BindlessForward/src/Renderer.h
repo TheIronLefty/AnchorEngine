@@ -52,6 +52,7 @@ struct SolidAngleSettings
     bool fastUpsampler = true;
     bool fullCompute = true;
     bool asyncCompute = false;
+    bool depthPrepass = false;
     int debugMode = 0; // 0 off, 1 filtered, 2 raw, 3 depth, 4 normals
 };
 
@@ -130,6 +131,7 @@ private:
         ComPtr<ID3D12Resource>         cb;
         uint8_t*                       cbPtr = nullptr;
         UINT64                         fence = 0;
+
     };
     struct Draw
     {
@@ -183,7 +185,9 @@ private:
     ComPtr<ID3D12CommandQueue>         queue_;
     ComPtr<ID3D12CommandQueue> aoQueue_;
     ComPtr<ID3D12Fence> aoFence_;
-
+    ComPtr<ID3D12PipelineState> psoDepthPrepass_;
+    ComPtr<ID3D12PipelineState> psoDepthMaskPrepass_;
+    ComPtr<ID3D12PipelineState> psoOpaqueEqual_;
     UINT64 aoFenceValue_ = 0;
     ComPtr<IDXGISwapChain3>            swap_;
     ComPtr<ID3D12DescriptorHeap>       rtvHeap_, dsvHeap_, srvHeap_;

@@ -79,6 +79,19 @@ float3x3 NormalMatrix(float3x3 m)
     return float3x3(c0, c1, c2) / det;
 }
 
+// Identical clip-space expression in depth and shading VS. Prevent reassociation.
+float4 CameraWorldPosition(float3 pos)
+{
+    precise float4 wp = mul(float4(pos, 1.0f), gDraw.world);
+    return wp;
+}
+
+float4 CameraClipPosition(float4 wp)
+{
+    precise float4 cp = mul(wp, gViewProj);
+    return cp;
+}
+
 VSOut VSMain(uint vid : SV_VertexID)
 {
     // 20-byte vertex: 12-byte position, 4-byte snorm10 normal, 4-byte half2 UV.
@@ -99,10 +112,10 @@ VSOut VSMain(uint vid : SV_VertexID)
         f16tof32(packedUV & 0xFFFFu),
         f16tof32(packedUV >> 16));
 
-    float4 wp = mul(float4(pos, 1.0), gDraw.world);
+    float4 wp = CameraWorldPosition(pos);
 
     VSOut o;
-    o.pos      = mul(wp, gViewProj);
+    o.pos      = CameraClipPosition(wp);
     o.worldPos = wp.xyz;
     o.normal   = mul(normal, NormalMatrix((float3x3)gDraw.world));
     o.uv       = uv;
@@ -115,6 +128,23 @@ struct ShadowVSOut
     float4 pos : SV_Position;
     float2 uv : TEXCOORD0;
 };
+
+float4 VSDepthOpaque(uint vid : SV_VertexID) : SV_Position
+{
+    uint base = gDraw.vertexByteOffset + vid * kVertexStride;
+    return CameraClipPosition(CameraWorldPosition(asfloat(gBuffers[gDraw.vbIndex].Load3(base))));
+}
+
+ShadowVSOut VSDepthMask(uint vid : SV_VertexID)
+{
+    uint base = gDraw.vertexByteOffset + vid * kVertexStride;
+    ByteAddressBuffer vb = gBuffers[gDraw.vbIndex];
+    ShadowVSOut o;
+    o.pos = CameraClipPosition(CameraWorldPosition(asfloat(vb.Load3(base))));
+    uint packedUV = vb.Load(base + 16);
+    o.uv = float2(f16tof32(packedUV & 0xFFFFu), f16tof32(packedUV >> 16));
+    return o;
+}
 
 float4 VSShadowOpaque(uint vid : SV_VertexID) : SV_Position
 {
@@ -387,6 +417,14 @@ float4 PSMain(VSOut i) : SV_Target
     }
     return float4(color, 1.0f);
 }
+
+// Depth is read-only and stencil is disabled: early testing is safe even for MASK.
+[earlydepthstencil]
+float4 PSMainPrepass(VSOut i) : SV_Target
+{
+    return PSMain(i);
+}
+
 
 // ACES Filmic fit (Krzysztof Narkowicz), not the full ACES RRT/ODT.
 // Linear Rec.709 input/output; the sRGB RTV performs display encoding.

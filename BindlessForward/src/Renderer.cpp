@@ -1139,6 +1139,8 @@ void Renderer::LoadModel(const ModelData& m)
         draw.material = static_cast<UINT>(n.material);
         draw.ibv = g.ibv;
         draw.world = n.world;
+        draw.localCenter = g.boundsCenter;
+        draw.localExtent = g.boundsExtent;
         const XMVECTOR worldCenter = XMVector3TransformCoord(XMLoadFloat3(&g.boundsCenter), XMLoadFloat4x4(&n.world));
         XMStoreFloat3(&draw.sortCenter, worldCenter);
         draw.boundsExtent = TransformExtents(g.boundsExtent, XMLoadFloat4x4(&n.world));
@@ -1158,6 +1160,19 @@ void Renderer::LoadModel(const ModelData& m)
 // ------------------------------------------------------------------------------------------------
 // Frame
 // ------------------------------------------------------------------------------------------------
+XMFLOAT4X4 Renderer::EditorWorld(size_t index) const { return draws_.at(index).world; }
+XMFLOAT3 Renderer::EditorCenter(size_t index) const { return draws_.at(index).sortCenter; }
+void Renderer::EditorSetWorld(size_t index, const XMFLOAT4X4& world)
+{
+    Draw& d = draws_.at(index);
+    if (std::memcmp(&d.world, &world, sizeof(world)) == 0) return;
+    d.world = world;
+    const XMMATRIX m = XMLoadFloat4x4(&world);
+    XMStoreFloat3(&d.sortCenter, XMVector3TransformCoord(XMLoadFloat3(&d.localCenter), m));
+    d.boundsExtent = TransformExtents(d.localExtent, m);
+    InvalidateShadowCache();
+}
+
 void Renderer::Render(FXMMATRIX view, const XMFLOAT3& camPos)
 {
     const UINT bb = swap_->GetCurrentBackBufferIndex();

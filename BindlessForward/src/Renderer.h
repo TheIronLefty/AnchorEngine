@@ -95,6 +95,11 @@ public:
     UINT GetShadowUpdates() const { return shadowUpdates_; }
     UINT GetShadowReuses() const { return shadowReuses_; }
     UINT64 GetShadowTriangles() const { return shadowTriangles_; }
+    // Editor transforms only update CPU draw metadata; geometry stays resident.
+    size_t EditorDrawCount() const { return draws_.size(); }
+    DirectX::XMFLOAT4X4 EditorWorld(size_t index) const;
+    DirectX::XMFLOAT3 EditorCenter(size_t index) const;
+    void EditorSetWorld(size_t index, const DirectX::XMFLOAT4X4& world);
     void Render(DirectX::FXMMATRIX view, const DirectX::XMFLOAT3& camPos);
 
     void SetVSync(bool on) { vsync_ = on; }
@@ -139,6 +144,7 @@ private:
         D3D12_INDEX_BUFFER_VIEW   ibv;                                          // per-mesh IB for the post-transform cache
         DirectX::XMFLOAT4X4       world;
         DirectX::XMFLOAT3         sortCenter; // world-space mesh bounds center for BLEND sorting
+        DirectX::XMFLOAT3         localCenter, localExtent;
         DirectX::XMFLOAT3         boundsExtent; // world AABB half extent
         bool                      transparent = false;
         bool                      masked = false;

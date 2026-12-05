@@ -48,6 +48,10 @@ struct SolidAngleSettings
     float fadeDistance = 100.0f;
     bool distanceScale = false;
     int filterRadius = 4;
+    bool computeDenoiser = true;
+    bool fastUpsampler = true;
+    bool fullCompute = true;
+    bool asyncCompute = false;
     int debugMode = 0; // 0 off, 1 filtered, 2 raw, 3 depth, 4 normals
 };
 
@@ -75,6 +79,15 @@ public:
     void SetShadows(const ShadowSettings& settings);
     void SetACES(bool enabled, float exposureEV) { acesEnabled_ = enabled; exposureEV_ = exposureEV; }
     void SetSolidAngle(const SolidAngleSettings& settings) { solidAngle_ = settings; }
+    bool SupportsComputeDenoiser() const { return aoComputeSupported_; }
+    bool SupportsFullComputeAO() const
+    {
+        return aoFullComputeSupported_;
+    }
+    bool SupportsAsyncAO() const
+    {
+        return aoQueue_.Get() != nullptr;
+    }
     bool UsesPackedHDR() const { return hdrFormat_ == DXGI_FORMAT_R11G11B10_FLOAT; }
     // Call after any future caster transform, geometry, alpha-mask or material edit.
     void InvalidateShadowCache();
@@ -99,11 +112,20 @@ public:
     static constexpr UINT kAOLinearSlot = kDepthSlot + 1;
     static constexpr UINT kAORawSlot = kAOLinearSlot + 1;
     static constexpr UINT kAOFilteredSlot = kAORawSlot + 1;
+    static constexpr UINT kAORawUavSlot = kAOFilteredSlot + 1;
+    static constexpr UINT kAOFilteredUavSlot = kAORawUavSlot + 1;
+    static constexpr UINT kAOLinearUavSlot = kAOFilteredUavSlot + 1;
+    static constexpr UINT kAOHdrUavSlot = kAOLinearUavSlot + 1;
     static constexpr UINT kMaxCascades = 4;
 
 private:
     struct Frame
     {
+        ComPtr<ID3D12CommandAllocator> aoAlloc;
+        ComPtr<ID3D12GraphicsCommandList> aoPrepareCmd;
+        ComPtr<ID3D12GraphicsCommandList> aoCompositeCmd;
+        ComPtr<ID3D12GraphicsCommandList> aoSkyCmd;
+        ComPtr<ID3D12GraphicsCommandList> aoPostCmd;
         ComPtr<ID3D12CommandAllocator> alloc;
         ComPtr<ID3D12Resource>         cb;
         uint8_t*                       cbPtr = nullptr;
@@ -159,6 +181,10 @@ private:
     ComPtr<IDXGIFactory6>              factory_;
     ComPtr<ID3D12Device>               dev_;
     ComPtr<ID3D12CommandQueue>         queue_;
+    ComPtr<ID3D12CommandQueue> aoQueue_;
+    ComPtr<ID3D12Fence> aoFence_;
+
+    UINT64 aoFenceValue_ = 0;
     ComPtr<IDXGISwapChain3>            swap_;
     ComPtr<ID3D12DescriptorHeap>       rtvHeap_, dsvHeap_, srvHeap_;
     UINT                               rtvInc_ = 0, srvInc_ = 0;
@@ -169,7 +195,14 @@ private:
     ComPtr<ID3D12PipelineState> tonemapPSO_;
     SolidAngleSettings solidAngle_{};
     ComPtr<ID3D12Resource> aoLinear_, aoRaw_, aoFiltered_;
-    ComPtr<ID3D12RootSignature> aoRoot_;
+    ComPtr<ID3D12RootSignature> aoRoot_, aoComputeRoot_;
+    ComPtr<ID3D12PipelineState> aoComputePSO_;
+    bool aoComputeSupported_ = false;
+    bool aoFullComputeSupported_ = false;
+
+    ComPtr<ID3D12PipelineState> aoDepthComputePSO_;
+    ComPtr<ID3D12PipelineState> aoAngleComputePSO_;
+    ComPtr<ID3D12PipelineState> aoCompositeComputePSO_;
     ComPtr<ID3D12PipelineState> aoDepthPSO_, aoPSO_, aoFilterPSO_, aoVerticalPSO_, aoCompositePSO_, aoDebugPSO_;
     bool acesEnabled_ = true;
     float exposureEV_ = 0.0f;

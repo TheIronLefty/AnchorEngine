@@ -9,10 +9,41 @@
 #include <cstring>
 #include <utility>
 
+// Enable ANCHOR_PIX_MARKERS in the project when WinPixEventRuntime is installed.
+#if defined(ANCHOR_PIX_MARKERS)
+#ifndef USE_PIX
+#define USE_PIX
+#endif
+#include <pix3.h>
+#pragma comment(lib, "WinPixEventRuntime.lib")
+#endif
+
 using namespace DirectX;
 
 namespace
 {
+// Scoped markers never span command-list Close/Reset or queue handoffs.
+struct GpuEvent {
+    ID3D12GraphicsCommandList* list;
+    GpuEvent(ID3D12GraphicsCommandList* cmd, const char* name, UINT64 color) : list(cmd) {
+#if defined(ANCHOR_PIX_MARKERS)
+        PIXBeginEvent(list, color, "%s", name);
+#else
+        (void)name; (void)color;
+#endif
+    }
+    ~GpuEvent() {
+#if defined(ANCHOR_PIX_MARKERS)
+        PIXEndEvent(list);
+#endif
+    }
+    GpuEvent(const GpuEvent&) = delete;
+    GpuEvent& operator=(const GpuEvent&) = delete;
+};
+constexpr UINT64 kGraphicsEvent = 0xff478bd6;
+constexpr UINT64 kAOEvent = 0xffd5a038;
+constexpr UINT64 kPostEvent = 0xff55ad81;
+
 float ClampFloat(float v, float lo, float hi) { return std::max(lo, std::min(v, hi)); }
 
 struct FrameConstants // matches cbuffer Frame in Forward.hlsl
@@ -229,9 +260,35 @@ void Renderer::Init(HWND hwnd, UINT w, UINT h)
     hdrFormat_ = hdrSupported(DXGI_FORMAT_R11G11B10_FLOAT) ? DXGI_FORMAT_R11G11B10_FLOAT : DXGI_FORMAT_R16G16B16A16_FLOAT;
     if (!hdrSupported(hdrFormat_)) throw std::runtime_error("No blendable HDR render target format available.");
 
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT aoSupport = {};
+    aoSupport.Format = DXGI_FORMAT_R8_UNORM;
+    aoComputeSupported_ = SUCCEEDED(dev_->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &aoSupport, sizeof(aoSupport))) &&
+        (aoSupport.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW) != 0 &&
+        (aoSupport.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE) != 0;
+
+    // In-place HDR composition requires both typed UAV loads and stores.
+    const auto typedUav = [&](DXGI_FORMAT format, UINT required2) {
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT support = {};
+        support.Format = format;
+        return SUCCEEDED(dev_->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) &&
+            (support.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW) != 0 &&
+            (support.Support2 & required2) == required2;
+    };
+    aoFullComputeSupported_ = aoComputeSupported_ &&
+        typedUav(DXGI_FORMAT_R32_FLOAT, D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE) &&
+        typedUav(hdrFormat_, D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD | D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE);
+
     D3D12_COMMAND_QUEUE_DESC qd = {};
     qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     CHECK(dev_->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue_)));
+    // Optional independent queue; leave the direct-queue compute path available.
+    if (aoFullComputeSupported_) {
+        qd.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+        if (SUCCEEDED(dev_->CreateCommandQueue(&qd, IID_PPV_ARGS(&aoQueue_)))) {
+            CHECK(dev_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&aoFence_)));
+            aoQueue_->SetName(L"Async AO compute queue");
+        }
+    }
 
     DXGI_SWAP_CHAIN_DESC1 sd = {};
     sd.Width            = w;
@@ -255,8 +312,8 @@ void Renderer::Init(HWND hwnd, UINT w, UINT h)
         CHECK(dev_->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&out)));
     };
     makeHeap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, kFrames * 2 + 4, false, rtvHeap_); // sRGB resolve, UNORM UI, then HDR scene
-    makeHeap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1 + kMaxCascades, false, dsvHeap_);
-    makeHeap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kAOFilteredSlot + 1, true, srvHeap_);
+    makeHeap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 2 + kMaxCascades, false, dsvHeap_);
+    makeHeap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kAOHdrUavSlot + 1, true, srvHeap_);
     dsvInc_ = dev_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
     rtvInc_ = dev_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
     srvInc_ = dev_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -266,6 +323,17 @@ void Renderer::Init(HWND hwnd, UINT w, UINT h)
         CHECK(dev_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&f.alloc)));
         f.cb = CreateUploadBuffer(kCbSize);
         CHECK(f.cb->Map(0, nullptr, (void**)&f.cbPtr));
+        if (aoQueue_) {
+            CHECK(dev_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE, IID_PPV_ARGS(&f.aoAlloc)));
+            auto makeList = [&](D3D12_COMMAND_LIST_TYPE type, ID3D12CommandAllocator* alloc,
+                ComPtr<ID3D12GraphicsCommandList>& list, const wchar_t* name) {
+                CHECK(dev_->CreateCommandList(0, type, alloc, nullptr, IID_PPV_ARGS(&list)));
+                CHECK(list->Close());
+                list->SetName(name);
+            };
+            makeList(D3D12_COMMAND_LIST_TYPE_COMPUTE, f.aoAlloc.Get(), f.aoPrepareCmd, L"AO all compute passes");
+            makeList(D3D12_COMMAND_LIST_TYPE_DIRECT, f.alloc.Get(), f.aoPostCmd, L"Graphics after async AO");
+        }
     }
     CHECK(dev_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, frames_[0].alloc.Get(), nullptr, IID_PPV_ARGS(&cmd_)));
     CHECK(cmd_->Close());
@@ -361,8 +429,10 @@ void Renderer::CreateSizeDependent()
         rtv.ptr += rtvInc_;
     }
 
-    // Shared HDR target is safe across frames: all accesses are ordered on the direct queue.
-    D3D12_RESOURCE_DESC hd = Tex2DDesc(hdrFormat_, width_, height_, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    // Shared HDR target is safe across frames: direct queue ordering and the AO completion wait serialize accesses.
+    auto hdrFlags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    if (aoFullComputeSupported_) hdrFlags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    D3D12_RESOURCE_DESC hd = Tex2DDesc(hdrFormat_, width_, height_, 1, hdrFlags);
     D3D12_CLEAR_VALUE hc = {};
     hc.Format = hdrFormat_;
     hc.Color[0] = 0.04f; hc.Color[1] = 0.06f; hc.Color[2] = 0.09f; hc.Color[3] = 1.0f;
@@ -376,6 +446,12 @@ void Renderer::CreateSizeDependent()
     hs.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     hs.Texture2D.MipLevels = 1;
     dev_->CreateShaderResourceView(hdrScene_.Get(), &hs, SrvCpu(kHdrSlot));
+    if (aoFullComputeSupported_) {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC u = {};
+        u.Format = hdrFormat_;
+        u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        dev_->CreateUnorderedAccessView(hdrScene_.Get(), nullptr, &u, SrvCpu(kAOHdrUavSlot));
+    }
 
 
     D3D12_RESOURCE_DESC dd = Tex2DDesc(DXGI_FORMAT_R32_TYPELESS, width_, height_, 1, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
@@ -388,6 +464,11 @@ void Renderer::CreateSizeDependent()
     depthView.Format = DXGI_FORMAT_D32_FLOAT;
     depthView.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
     dev_->CreateDepthStencilView(depth_.Get(), &depthView, dsvHeap_->GetCPUDescriptorHandleForHeapStart());
+    // Independent read-only DSV for the sky while the compute queue reads depth.
+    auto readOnlyDsv = dsvHeap_->GetCPUDescriptorHandleForHeapStart();
+    readOnlyDsv.ptr += SIZE_T(1 + kMaxCascades) * dsvInc_;
+    depthView.Flags = D3D12_DSV_FLAG_READ_ONLY_DEPTH;
+    dev_->CreateDepthStencilView(depth_.Get(), &depthView, readOnlyDsv);
     D3D12_SHADER_RESOURCE_VIEW_DESC ds = hs;
     ds.Format = DXGI_FORMAT_R32_FLOAT;
     dev_->CreateShaderResourceView(depth_.Get(), &ds, SrvCpu(kDepthSlot));
@@ -399,7 +480,9 @@ void Renderer::CreateSizeDependent()
         const UINT hw = (width_ + 1) / 2, hh = (height_ + 1) / 2;
         const UINT tw = i == 0 ? ((width_ + 3) & ~3u) : (i == 1 ? ((hw + 3) & ~3u) : hw);
         const UINT th = i == 0 ? ((height_ + 3) & ~3u) : (i == 1 ? ((hh + 3) & ~3u) : hh);
-        auto ad = Tex2DDesc(fmt, tw, th, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        auto flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        if ((i != 0 && aoComputeSupported_) || (i == 0 && aoFullComputeSupported_)) flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        auto ad = Tex2DDesc(fmt, tw, th, 1, flags);
         D3D12_SHADER_RESOURCE_VIEW_DESC as = hs;
         as.Format = fmt;
         CHECK(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &ad,
@@ -407,6 +490,12 @@ void Renderer::CreateSizeDependent()
         rtv.ptr += rtvInc_;
         dev_->CreateRenderTargetView(target.Get(), nullptr, rtv);
         dev_->CreateShaderResourceView(target.Get(), &as, SrvCpu(kAOLinearSlot + i));
+        if ((i != 0 && aoComputeSupported_) || (i == 0 && aoFullComputeSupported_)) {
+            D3D12_UNORDERED_ACCESS_VIEW_DESC u = {};
+            u.Format = fmt;
+            u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            dev_->CreateUnorderedAccessView(target.Get(), nullptr, &u, SrvCpu(i == 0 ? kAOLinearUavSlot : kAORawUavSlot + i - 1));
+        }
     }
 }
 
@@ -660,6 +749,55 @@ void Renderer::CreatePipeline()
     makeAO("PSSolidVertical", DXGI_FORMAT_R8_UNORM, false, aoVerticalPSO_);
     makeAO("PSSolidComposite", hdrFormat_, true, aoCompositePSO_);
     makeAO("PSSolidComposite", hdrFormat_, false, aoDebugPSO_);
+    if (aoComputeSupported_) {
+        // t1 linear atlas, t2 raw atlas, t3 horizontal, u0 output; no graphics root visibility restrictions.
+        D3D12_DESCRIPTOR_RANGE ranges[8] = {};
+        D3D12_ROOT_PARAMETER params[9] = {};
+        for (UINT i = 0; i < 4; ++i) {
+            ranges[i].RangeType = i == 3 ? D3D12_DESCRIPTOR_RANGE_TYPE_UAV : D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+            ranges[i].NumDescriptors = 1;
+            ranges[i].BaseShaderRegister = i == 3 ? 0 : i + 1;
+            ranges[i].RegisterSpace = 5;
+            params[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            params[i].DescriptorTable = {1, &ranges[i]};
+            params[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        }
+        params[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        params[4].Constants = {3, 0, 16};
+        // Preserve the existing filter root indices. Add t0, u1, u2, u3.
+        for (UINT j = 0; j < 4; ++j) {
+            auto& range = ranges[4 + j];
+            range.RangeType = j == 0 ? D3D12_DESCRIPTOR_RANGE_TYPE_SRV : D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+            range.NumDescriptors = 1;
+            range.BaseShaderRegister = j;
+            range.RegisterSpace = 5;
+            auto& param = params[5 + j];
+            param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            param.DescriptorTable = {1, &range};
+            param.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        }
+        D3D12_ROOT_SIGNATURE_DESC rd = {};
+        rd.NumParameters = 9;
+        rd.pParameters = params;
+        ComPtr<ID3DBlob> blob, error;
+        CHECK(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &error));
+        CHECK(dev_->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&aoComputeRoot_)));
+        auto cs = CompileShader(path, "CSSolidFilter", "cs_5_1");
+        D3D12_COMPUTE_PIPELINE_STATE_DESC cp = {};
+        cp.pRootSignature = aoComputeRoot_.Get();
+        cp.CS = {cs->GetBufferPointer(), cs->GetBufferSize()};
+        CHECK(dev_->CreateComputePipelineState(&cp, IID_PPV_ARGS(&aoComputePSO_)));
+        if (aoFullComputeSupported_) {
+            auto makeCompute = [&](const char* entry, ComPtr<ID3D12PipelineState>& pso) {
+                auto shader = CompileShader(path, entry, "cs_5_1");
+                cp.CS = {shader->GetBufferPointer(), shader->GetBufferSize()};
+                CHECK(dev_->CreateComputePipelineState(&cp, IID_PPV_ARGS(&pso)));
+            };
+            makeCompute("CSSolidDepth", aoDepthComputePSO_);
+            makeCompute("CSSolidAngle", aoAngleComputePSO_);
+            makeCompute(hdrFormat_ == DXGI_FORMAT_R11G11B10_FLOAT ? "CSSolidCompositePacked" : "CSSolidCompositeRGBA", aoCompositeComputePSO_);
+        }
+    }
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -1190,6 +1328,7 @@ void Renderer::Render(FXMMATRIX view, const XMFLOAT3& camPos)
     };
     cmd_->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     if (shadowUpdates_ != 0) {
+        GpuEvent event(cmd_.Get(), "Shadow maps", kGraphicsEvent);
         auto toDepth = Transition(shadowMap_.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE);
         cmd_->ResourceBarrier(1, &toDepth);
         cmd_->SetGraphicsRootSignature(shadowRootSig_.Get());
@@ -1200,6 +1339,8 @@ void Renderer::Render(FXMMATRIX view, const XMFLOAT3& camPos)
         cmd_->RSSetScissorRects(1, &shadowSC);
         for (UINT c = 0; c < shadowCascadeCount_; ++c) {
             if (!updateCascade[c]) continue; // never clear a cached slice
+            const char* names[] = {"Cascade 0", "Cascade 1", "Cascade 2", "Cascade 3"};
+            GpuEvent event(cmd_.Get(), names[c], kGraphicsEvent);
             auto dsv = ShadowDsv(c);
             cmd_->OMSetRenderTargets(0, nullptr, FALSE, &dsv);
             cmd_->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
@@ -1245,29 +1386,157 @@ void Renderer::Render(FXMMATRIX view, const XMFLOAT3& camPos)
     cmd_->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
 
     // OPAQUE and MASK first: normal depth writes preserve early-Z and MASK uses clip().
-    for (const Draw& d : draws_) {
-        if (!d.transparent) drawOne(d, 0);
+    {
+        GpuEvent event(cmd_.Get(), "Opaque + alpha mask", kGraphicsEvent);
+        for (const Draw& d : draws_) {
+            if (!d.transparent) drawOne(d, 0);
+        }
     }
 
-    // Solid-angle visibility from opaque depth, before sky and glass.
+    bool asyncAO = false;
+    // Solid-angle visibility from opaque depth, before glass.
     if (solidAngle_.enabled) {
         cmd_->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
-        auto barrier = Transition(depth_.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-        cmd_->ResourceBarrier(1, &barrier);
-        cmd_->SetGraphicsRootSignature(aoRoot_.Get());
+        const bool fullCompute = solidAngle_.fullCompute && solidAngle_.computeDenoiser && aoFullComputeSupported_;
+        asyncAO = fullCompute && solidAngle_.asyncCompute && aoQueue_;
+        const auto depthReadState = fullCompute ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        auto barrier = Transition(depth_.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, depthReadState);
+        if (!asyncAO) cmd_->ResourceBarrier(1, &barrier);
         const UINT aw = (width_ + 3) & ~3u, ah = (height_ + 3) & ~3u;
         const D3D12_VIEWPORT avp = {0, 0, float(aw), float(ah), 0, 1};
         const D3D12_RECT asc = {0, 0, LONG(aw), LONG(ah)};
-        cmd_->RSSetViewports(1, &avp);
-        cmd_->RSSetScissorRects(1, &asc);
         const float tanHalf = tanf(kCameraFov * 0.5f);
         const float constants[16] = {
             float(width_), float(height_), tanHalf * aspect, tanHalf,
             kCameraNear, kCameraFar, ClampFloat(solidAngle_.radius, 0.05f, 10.0f), ClampFloat(solidAngle_.power, 0.1f, 4.0f),
             ClampFloat(solidAngle_.strength, 0.0f, 1.0f), ClampFloat(solidAngle_.fadeDistance, 1.0f, kCameraFar),
             float(std::max(0, std::min(2, solidAngle_.quality))), float(std::max(0, std::min(5, solidAngle_.filterRadius))),
-            float(solidAngle_.distanceScale), float(solidAngle_.debugMode), 0.0f, 0.0f
+            float(solidAngle_.distanceScale), float(solidAngle_.debugMode), 0.0f, float(solidAngle_.fastUpsampler)
         };
+        if (fullCompute) {
+            const auto ps = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            const auto cs = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            const auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            const auto rt = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            const auto common = D3D12_RESOURCE_STATE_COMMON;
+            ID3D12GraphicsCommandList* workCmd = cmd_.Get();
+            auto submit = [&](ID3D12CommandQueue* queue, ID3D12GraphicsCommandList* list) {
+                CHECK(list->Close());
+                ID3D12CommandList* lists[] = { list };
+                queue->ExecuteCommandLists(1, lists);
+            };
+            if (asyncAO) {
+                // Release graphics-only states on the direct queue. Compute lists
+                // never record transitions involving PIXEL_SHADER_RESOURCE or RT.
+                // Batch the producer release. Sky runs after AO, so all five
+                // compute passes can use one command list and one queue handoff.
+                D3D12_RESOURCE_BARRIER release[] = {
+                    barrier,
+                    Transition(aoLinear_.Get(), ps, cs),
+                    Transition(aoRaw_.Get(), ps, cs),
+                    Transition(aoFiltered_.Get(), ps, cs),
+                    Transition(hdrScene_.Get(), rt, common)
+                };
+                cmd_->ResourceBarrier(5, release);
+                submit(queue_.Get(), cmd_.Get());
+                const UINT64 depthReady = ++fenceValue_;
+                CHECK(queue_->Signal(fence_.Get(), depthReady));
+                CHECK(aoQueue_->Wait(fence_.Get(), depthReady));
+                // The existing per-frame direct fence also covers all prior AO
+                // submissions, because direct waits for AO before its final signal.
+                CHECK(f.aoAlloc->Reset());
+                CHECK(f.aoPrepareCmd->Reset(f.aoAlloc.Get(), nullptr));
+                workCmd = f.aoPrepareCmd.Get();
+                workCmd->SetDescriptorHeaps(1, heaps);
+            }
+            const auto aoRest = asyncAO ? cs : ps;
+            const UINT hw = (width_ + 1) / 2, hh = (height_ + 1) / 2;
+            const UINT paw = (hw + 3) & ~3u, pah = (hh + 3) & ~3u;
+            auto change = [&](ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
+                auto b = Transition(resource, before, after);
+                workCmd->ResourceBarrier(1, &b);
+            };
+            auto bind = [&](UINT root, UINT slot) {
+                auto gpu = srvHeap_->GetGPUDescriptorHandleForHeapStart();
+                gpu.ptr += UINT64(slot) * srvInc_;
+                workCmd->SetComputeRootDescriptorTable(root, gpu);
+            };
+            auto dispatch = [&](const char* name, ID3D12PipelineState* pso, UINT w, UINT h) {
+                GpuEvent event(workCmd, name, kAOEvent);
+                workCmd->SetPipelineState(pso);
+                workCmd->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
+            };
+            workCmd->SetComputeRootSignature(aoComputeRoot_.Get());
+            workCmd->SetComputeRoot32BitConstants(4, 16, constants, 0);
+            // Depth prep (full padded atlas).
+            change(aoLinear_.Get(), aoRest, uav);
+            bind(5, kDepthSlot); // t0
+            bind(7, kAOLinearUavSlot); // u2
+            dispatch("AO / Depth preparation", aoDepthComputePSO_.Get(), aw, ah);
+            change(aoLinear_.Get(), uav, cs);
+            // Horizon evaluation (half padded atlas).
+            change(aoRaw_.Get(), aoRest, uav);
+            bind(0, kAOLinearSlot); // t1
+            bind(3, kAORawUavSlot); // u0
+            dispatch("AO / Solid angle", aoAngleComputePSO_.Get(), paw, pah);
+            change(aoRaw_.Get(), uav, cs);
+            // Same two shared-memory denoiser dispatches as the mixed path.
+            if (solidAngle_.debugMode != 2) {
+                change(aoFiltered_.Get(), aoRest, uav);
+                bind(1, kAORawSlot);
+                bind(2, kAORawSlot);
+                bind(3, kAOFilteredUavSlot);
+                dispatch("AO / Horizontal compute filter", aoComputePSO_.Get(), hw, hh);
+                change(aoFiltered_.Get(), uav, cs);
+                change(aoRaw_.Get(), cs, uav);
+                bind(1, kAOFilteredSlot);
+                bind(2, kAOFilteredSlot);
+                bind(3, kAORawUavSlot);
+                const float vertical = 1.0f;
+                workCmd->SetComputeRoot32BitConstants(4, 1, &vertical, 14);
+                dispatch("AO / Vertical compute filter", aoComputePSO_.Get(), hw, hh);
+                change(aoRaw_.Get(), uav, cs);
+                if (!asyncAO) change(aoFiltered_.Get(), cs, ps);
+            }
+            // Full-resolution reconstruction and in-place HDR multiplication.
+            // Each thread owns exactly one HDR pixel; no cross-thread RMW hazard.
+            change(hdrScene_.Get(), asyncAO ? common : rt, uav);
+            bind(1, kAORawSlot);
+            bind(2, kAORawSlot);
+            bind(hdrFormat_ == DXGI_FORMAT_R11G11B10_FLOAT ? 6 : 8, kAOHdrUavSlot);
+            workCmd->SetComputeRoot32BitConstants(4, 16, constants, 0);
+            dispatch("AO / Upsample + HDR composite", aoCompositeComputePSO_.Get(), width_, height_);
+            // State transitions order all writes before subsequent graphics reads.
+            if (asyncAO) {
+                // Release the written HDR resource before handing it to graphics.
+                change(hdrScene_.Get(), uav, common);
+                submit(aoQueue_.Get(), workCmd);
+                const UINT64 aoReady = ++aoFenceValue_;
+                CHECK(aoQueue_->Signal(aoFence_.Get(), aoReady));
+                CHECK(queue_->Wait(aoFence_.Get(), aoReady));
+                // A separate list avoids resubmitting an in-flight command list.
+                // Swap back after the final graphics submission below.
+                cmd_.Swap(f.aoPostCmd);
+                CHECK(cmd_->Reset(f.alloc.Get(), nullptr));
+                cmd_->SetDescriptorHeaps(1, heaps);
+                cmd_->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                D3D12_RESOURCE_BARRIER acquire[] = {
+                    Transition(hdrScene_.Get(), common, rt),
+                    Transition(aoRaw_.Get(), cs, ps),
+                    Transition(aoLinear_.Get(), cs, ps),
+                    Transition(aoFiltered_.Get(), cs, ps),
+                    Transition(depth_.Get(), depthReadState, D3D12_RESOURCE_STATE_DEPTH_WRITE)
+                };
+                cmd_->ResourceBarrier(5, acquire);
+            } else {
+                change(hdrScene_.Get(), uav, rt);
+                change(aoRaw_.Get(), cs, ps);
+                change(aoLinear_.Get(), cs, ps);
+            }
+        } else {
+        cmd_->SetGraphicsRootSignature(aoRoot_.Get());
+        cmd_->RSSetViewports(1, &avp);
+        cmd_->RSSetScissorRects(1, &asc);
         cmd_->SetGraphicsRoot32BitConstants(4, 16, constants, 0);
         auto aoBind = [&](UINT root, UINT slot) {
             auto gpu = srvHeap_->GetGPUDescriptorHandleForHeapStart();
@@ -1275,7 +1544,8 @@ void Renderer::Render(FXMMATRIX view, const XMFLOAT3& camPos)
             cmd_->SetGraphicsRootDescriptorTable(root, gpu);
         };
         aoBind(0, kDepthSlot);
-        auto aoPass = [&](ID3D12Resource* target, UINT slot, ID3D12PipelineState* pso) {
+        auto aoPass = [&](const char* name, ID3D12Resource* target, UINT slot, ID3D12PipelineState* pso) {
+            GpuEvent event(cmd_.Get(), name, kAOEvent);
             auto b = Transition(target, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
             cmd_->ResourceBarrier(1, &b);
             auto ar = rtvHeap_->GetCPUDescriptorHandleForHeapStart();
@@ -1287,7 +1557,7 @@ void Renderer::Render(FXMMATRIX view, const XMFLOAT3& camPos)
             b = Transition(target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
             cmd_->ResourceBarrier(1, &b);
         };
-        aoPass(aoLinear_.Get(), 0, aoDepthPSO_.Get());
+        aoPass("AO / Depth preparation (PS)", aoLinear_.Get(), 0, aoDepthPSO_.Get());
         aoBind(1, kAOLinearSlot);
         const UINT hw = (width_ + 1) / 2, hh = (height_ + 1) / 2;
         const UINT paw = (hw + 3) & ~3u, pah = (hh + 3) & ~3u;
@@ -1297,18 +1567,68 @@ void Renderer::Render(FXMMATRIX view, const XMFLOAT3& camPos)
         const D3D12_RECT has = {0, 0, LONG(hw), LONG(hh)};
         cmd_->RSSetViewports(1, &pav);
         cmd_->RSSetScissorRects(1, &pas);
-        aoPass(aoRaw_.Get(), 1, aoPSO_.Get());
+        aoPass("AO / Solid angle (PS)", aoRaw_.Get(), 1, aoPSO_.Get());
         aoBind(2, kAORawSlot);
         aoBind(3, kAORawSlot);
         // Keep the raw atlas intact for its diagnostic view; otherwise ping-pong.
-        if (solidAngle_.debugMode != 2) {
+        if (solidAngle_.debugMode != 2 && solidAngle_.computeDenoiser && aoComputeSupported_) {
+            // Dispatch on the existing direct queue. No asynchronous queue or extra fences.
+            cmd_->SetComputeRootSignature(aoComputeRoot_.Get());
+            cmd_->SetPipelineState(aoComputePSO_.Get());
+            auto computeBind = [&](UINT root, UINT slot) {
+                auto gpu = srvHeap_->GetGPUDescriptorHandleForHeapStart();
+                gpu.ptr += UINT64(slot) * srvInc_;
+                cmd_->SetComputeRootDescriptorTable(root, gpu);
+            };
+            auto change = [&](ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
+                auto b = Transition(resource, before, after);
+                cmd_->ResourceBarrier(1, &b);
+            };
+            const auto ps = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            const auto cs = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            const auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            change(aoLinear_.Get(), ps, cs);
+            change(aoRaw_.Get(), ps, cs);
+            change(aoFiltered_.Get(), ps, uav);
+            computeBind(0, kAOLinearSlot);
+            computeBind(1, kAORawSlot);
+            computeBind(2, kAORawSlot); // Both SRVs point at the input, never the active UAV.
+            computeBind(3, kAOFilteredUavSlot);
+            cmd_->SetComputeRoot32BitConstants(4, 16, constants, 0);
+            {
+                GpuEvent event(cmd_.Get(), "AO / Horizontal compute filter", kAOEvent);
+                cmd_->Dispatch((hw + 7) / 8, (hh + 7) / 8, 1);
+            }
+            // Transitions synchronize horizontal writes before vertical reads.
+            change(aoFiltered_.Get(), uav, cs);
+            change(aoRaw_.Get(), cs, uav);
+            computeBind(1, kAOFilteredSlot);
+            computeBind(2, kAOFilteredSlot);
+            computeBind(3, kAORawUavSlot);
+            const float vertical = 1.0f;
+            cmd_->SetComputeRoot32BitConstants(4, 1, &vertical, 14); // saPad.x
+            {
+                GpuEvent event(cmd_.Get(), "AO / Vertical compute filter", kAOEvent);
+                cmd_->Dispatch((hw + 7) / 8, (hh + 7) / 8, 1);
+            }
+            change(aoRaw_.Get(), uav, ps);
+            change(aoFiltered_.Get(), cs, ps);
+            change(aoLinear_.Get(), cs, ps);
+            // Restore graphics PSO inputs explicitly before composite.
+            cmd_->SetGraphicsRootSignature(aoRoot_.Get());
+            cmd_->SetGraphicsRoot32BitConstants(4, 16, constants, 0);
+            aoBind(0, kDepthSlot);
+            aoBind(1, kAOLinearSlot);
+            aoBind(2, kAORawSlot);
+            aoBind(3, kAORawSlot);
+        } else if (solidAngle_.debugMode != 2) {
             cmd_->RSSetViewports(1, &hav);
             cmd_->RSSetScissorRects(1, &has);
-            aoPass(aoFiltered_.Get(), 2, aoFilterPSO_.Get());
+            aoPass("AO / Horizontal filter (PS)", aoFiltered_.Get(), 2, aoFilterPSO_.Get());
             // Neither SRV table may point at the active raw RTV during the vertical pass.
             aoBind(2, kAOFilteredSlot);
             aoBind(3, kAOFilteredSlot);
-            aoPass(aoRaw_.Get(), 1, aoVerticalPSO_.Get());
+            aoPass("AO / Vertical filter (PS)", aoRaw_.Get(), 1, aoVerticalPSO_.Get());
             // Raw storage now contains filtered AO in ordinary screen order.
             aoBind(2, kAORawSlot);
             aoBind(3, kAORawSlot);
@@ -1316,11 +1636,19 @@ void Renderer::Render(FXMMATRIX view, const XMFLOAT3& camPos)
         cmd_->RSSetViewports(1, &vp);
         cmd_->RSSetScissorRects(1, &sc);
         cmd_->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
-        cmd_->SetPipelineState((solidAngle_.debugMode != 0) ? aoDebugPSO_.Get() : aoCompositePSO_.Get());
-        cmd_->DrawInstanced(3, 1, 0, 0);
+        {
+            GpuEvent event(cmd_.Get(), "AO / Upsample + composite (PS)", kAOEvent);
+            cmd_->SetPipelineState((solidAngle_.debugMode != 0) ? aoDebugPSO_.Get() : aoCompositePSO_.Get());
+            cmd_->DrawInstanced(3, 1, 0, 0);
+        }
         cmd_->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
-        barrier = Transition(depth_.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE);
-        cmd_->ResourceBarrier(1, &barrier);
+        } // mixed graphics/compute fallback
+        cmd_->RSSetViewports(1, &vp);
+        cmd_->RSSetScissorRects(1, &sc);
+        if (!asyncAO) {
+            barrier = Transition(depth_.Get(), depthReadState, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+            cmd_->ResourceBarrier(1, &barrier);
+        }
         // Restore forward bindings for sky and alpha blending.
         cmd_->SetGraphicsRootSignature(rootSig_.Get());
         bindCommon();
@@ -1330,6 +1658,7 @@ void Renderer::Render(FXMMATRIX view, const XMFLOAT3& camPos)
 
     // Fill only uncovered pixels before transparent blending. No depth writes.
     if (directionalLight_.atmosphereEnabled && !(solidAngle_.enabled && (solidAngle_.debugMode != 0))) {
+        GpuEvent event(cmd_.Get(), "Atmosphere", kGraphicsEvent);
         cmd_->SetPipelineState(psoSky_.Get());
         cmd_->DrawInstanced(3, 1, 0, 0);
     }
@@ -1347,6 +1676,7 @@ void Renderer::Render(FXMMATRIX view, const XMFLOAT3& camPos)
         }
     }
     if (!transparent.empty() && !(solidAngle_.enabled && (solidAngle_.debugMode != 0))) {
+        GpuEvent event(cmd_.Get(), "Transparent materials", kGraphicsEvent);
         std::stable_sort(transparent.begin(), transparent.end(),
             [](const auto& a, const auto& b) { return a.first > b.first; });
         cmd_->SetPipelineState(psoBlend_.Get());
@@ -1354,6 +1684,8 @@ void Renderer::Render(FXMMATRIX view, const XMFLOAT3& camPos)
     }
 
     // Resolve scene-linear HDR after transparent blending. The sRGB RTV encodes once.
+    {
+    GpuEvent event(cmd_.Get(), "ACES / Tonemap", kPostEvent);
     D3D12_RESOURCE_BARRIER postBarriers[] = {
         Transition(hdrScene_.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
         Transition(backBuffers_[bb].Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET)
@@ -1374,8 +1706,11 @@ void Renderer::Render(FXMMATRIX view, const XMFLOAT3& camPos)
     cmd_->DrawInstanced(3, 1, 0, 0);
 
 
+    } // tonemap marker
+
     // UI pass: drawn on top, into the UNORM view of the same back buffer, no depth.
     if (imguiReady_ && uiBegun_) {
+        GpuEvent event(cmd_.Get(), "ImGui", kPostEvent);
         ImGui::Render();
         D3D12_CPU_DESCRIPTOR_HANDLE uiRtv = rtv;
         uiRtv.ptr += SIZE_T(kFrames) * rtvInc_;
@@ -1390,6 +1725,7 @@ void Renderer::Render(FXMMATRIX view, const XMFLOAT3& camPos)
 
     ID3D12CommandList* lists[] = { cmd_.Get() };
     queue_->ExecuteCommandLists(1, lists);
+    if (asyncAO) cmd_.Swap(f.aoPostCmd); // restore the ordinary direct list
     CHECK(swap_->Present(vsync_ ? 1 : 0, (!vsync_ && tearing_) ? DXGI_PRESENT_ALLOW_TEARING : 0));
 
     CHECK(queue_->Signal(fence_.Get(), ++fenceValue_));

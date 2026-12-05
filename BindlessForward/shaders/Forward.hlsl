@@ -451,12 +451,16 @@ float3 SA_Position(int2 p, float z)
     float2 uv = (float2(p)+0.5f)/saSize;
     return float3((uv*float2(2,-2)+float2(-1,1))*saTanHalf*z,z);
 }
-float4 PSSolidDepth(float4 pos:SV_Position):SV_Target
+float SA_EvaluateDepth(int2 atlasPixel)
 {
-    int2 p=SA_Screen(int2(pos.xy));
+    int2 p=SA_Screen(atlasPixel);
     if (!SA_Inside(p)) return saFar;
     float d=saDeviceDepth.Load(int3(p,0));
     return d >= 1.0f ? saFar : saNear / max(1.0f-d*(1.0f-saNear/saFar),1e-8f);
+}
+float4 PSSolidDepth(float4 pos:SV_Position):SV_Target
+{
+    return SA_EvaluateDepth(int2(pos.xy));
 }
 float3 SA_Normal(int2 p,float3 center,float3 viewDir)
 {
@@ -487,9 +491,9 @@ float SA_Horizon(int2 p,float3 origin,float3 viewDir,float tangentCos,float invR
     // Smooth distance attenuation; no hard world-space cut-off at the horizon.
     return tangentCos+max(0.0f,candidate-tangentCos)/(1.0f+d2*invRadius2);
 }
-float4 PSSolidAngle(float4 pos:SV_Position):SV_Target
+float SA_EvaluateAngle(int2 atlasPixel)
 {
-    int2 halfPixel=SA_AOScreen(int2(pos.xy));
+    int2 halfPixel=SA_AOScreen(atlasPixel);
     if(!SA_HalfInside(halfPixel)) return 1;
     int2 p=SA_Representative(halfPixel);
     float z=SA_Z(p); if(z>=saFar || z>=saFade) return 1;
@@ -537,6 +541,10 @@ float4 PSSolidAngle(float4 pos:SV_Position):SV_Target
     visibility=lerp(1.0f,pow(visibility,saPower),saturate(saStrength));
     return lerp(1.0f,visibility,saturate(projected-1.0f));
 }
+float4 PSSolidAngle(float4 pos:SV_Position):SV_Target
+{
+    return SA_EvaluateAngle(int2(pos.xy));
+}
 float SA_Raw(int2 p) { return saVisibilityAtlas.Load(int3(SA_AOAtlas(clamp(p,int2(0,0),SA_HalfSize()-1)),0)); }
 float SA_HalfZ(int2 p) { return SA_Z(SA_Representative(clamp(p,int2(0,0),SA_HalfSize()-1))); }
 // Measure separation perpendicular to the receiver plane, not along camera Z.
@@ -569,6 +577,61 @@ float SA_Filter(int2 p,int2 axis,bool horizontal)
     }
     return weight>1e-6f?sum/weight:1.0f;
 }
+// Tiled separable denoising. The 8x8 output tile cooperatively loads a
+// one-dimensional halo (maximum radius 5). Keep the original receiver-plane
+// weight, normal reconstruction and R8 quantization in both passes.
+RWTexture2D<unorm float> saFilterOutput : register(u0, space5);
+groupshared float saSharedZ[144];
+groupshared float saSharedAO[144];
+[numthreads(8,8,1)]
+void CSSolidFilter(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID,
+                   uint index : SV_GroupIndex)
+{
+    bool vertical = saPad.x > 0.5f;
+    int radius = clamp(int(saFilterRadius),0,5);
+    int pitch = 8 + 2*radius;
+    int2 origin = int2(group.xy)*8;
+    for (uint j=index; j<uint(pitch*8); j+=64u)
+    {
+        int along=int(j)%pitch-radius;
+        int across=int(j)/pitch;
+        int2 q=origin+(vertical?int2(across,along):int2(along,across));
+        float d=saFar, v=1.0f;
+        if(SA_HalfInside(q))
+        {
+            d=SA_Z(SA_Representative(q));
+            if(d<saFar) v=vertical?saHorizontal.Load(int3(q,0)):SA_Raw(q);
+        }
+        saSharedZ[j]=d;
+        saSharedAO[j]=v;
+    }
+    // All lanes, including out-of-bounds lanes at the screen edge, must arrive.
+    GroupMemoryBarrierWithGroupSync();
+    int2 p=origin+int2(local.xy);
+    if(!SA_HalfInside(p)) return;
+    int center=(vertical?int(local.x):int(local.y))*pitch+
+               (vertical?int(local.y):int(local.x))+radius;
+    float z=saSharedZ[center];
+    if(z>=saFar) { saFilterOutput[p]=1.0f; return; }
+    int2 sp=SA_Representative(p);
+    float3 P=SA_Position(sp,z);
+    float3 N=SA_Normal(sp,P,normalize(-P));
+    float footprint=4.0f*saTanHalf.y*z/saSize.y;
+    float tolerance=max(0.002f,max(footprint*1.5f,z*0.001f));
+    int2 axis=vertical?int2(0,1):int2(1,0);
+    float sum=0,weight=0;
+    [loop] for(int k=-radius;k<=radius;++k)
+    {
+        float d=saSharedZ[center+k];
+        if(d>=saFar) continue;
+        int2 sq=SA_Representative(p+axis*k);
+        float residual=abs(dot(N,SA_Position(sq,d)-P));
+        float edge=SA_PlaneWeight(residual,tolerance*(1.0f+0.15f*abs(k)));
+        float w=float(radius+1-abs(k))*edge;
+        sum+=saSharedAO[center+k]*w; weight+=w;
+    }
+    saFilterOutput[p]=weight>1e-6f?sum/weight:1.0f;
+}
 float4 PSSolidHorizontal(float4 pos:SV_Position):SV_Target
 {
     return SA_Filter(int2(pos.xy),int2(1,0),true);
@@ -578,14 +641,44 @@ float4 PSSolidVertical(float4 pos:SV_Position):SV_Target
     return SA_Filter(int2(pos.xy),int2(0,1),false);
 }
 // Filtered AO is in ordinary half-resolution screen order in t3.
-float4 PSSolidComposite(float4 pos:SV_Position):SV_Target
+// Equivalent receiver plane in screen coordinates. Inverse view Z is affine
+// on a perspective-projected plane. Scale by center Z to avoid tiny gradients.
+float3 SA_ReciprocalPlane(int2 p,float z,out float2 gradient)
 {
-    int2 p=int2(pos.xy);
+    int2 size=SA_Size();
+    float zl=SA_Z(p-int2(1,0)), zr=SA_Z(p+int2(1,0));
+    float zu=SA_Z(p-int2(0,1)), zd=SA_Z(p+int2(0,1));
+    // Same one-sided derivative selection as SA_Normal.
+    bool right=p.x==0 || (p.x<size.x-1 && abs(zr-z)<abs(z-zl));
+    bool down=p.y==0 || (p.y<size.y-1 && abs(zd-z)<abs(z-zu));
+    float zx=right?zr:zl, zy=down?zd:zu;
+    gradient=float2((right?1.0f:-1.0f)*(z-zx)/zx,
+                    (down?1.0f:-1.0f)*(z-zy)/zy);
+    float2 rayStep=float2(2.0f,-2.0f)*saTanHalf/saSize;
+    float2 ray=(float2(p)+0.5f)*rayStep+float2(-1,1)*saTanHalf;
+    float2 nxy=gradient/rayStep;
+    return float3(nxy,1.0f-dot(nxy,ray));
+}
+float4 SA_EvaluateComposite(int2 p)
+{
     float z=SA_Z(p); if(z>=saFar) return 1;
     if(saDebug==2.0f) return SA_Raw(p/2);
     if(saDebug==3.0f) return z/saFar;
-    float3 P=SA_Position(p,z);
-    float3 N=SA_Normal(p,P,normalize(-P));
+    // saPad.y is the runtime A/B switch; normals debug keeps the reference.
+    bool fast=saPad.y>0.5f && saDebug!=4.0f && all(SA_Size()>1);
+    float3 P=0, N=0;
+    float2 gradient=0;
+    float invPlaneLength=0;
+    [branch] if(fast)
+    {
+        float3 plane=SA_ReciprocalPlane(p,z,gradient);
+        invPlaneLength=rsqrt(dot(plane,plane));
+    }
+    else
+    {
+        P=SA_Position(p,z);
+        N=SA_Normal(p,P,normalize(-P));
+    }
     if(saDebug==4.0f) return float4(N*0.5f+0.5f,1);
     float2 hp=float2(p)*0.5f;
     int2 center=int2(floor(hp+0.5f));
@@ -605,10 +698,58 @@ float4 PSSolidComposite(float4 pos:SV_Position):SV_Target
         if(spatial<=0.0f) continue;
         int2 sp=SA_Representative(q);
         float sz=SA_Z(sp); if(sz>=saFar) continue;
-        float residual=abs(dot(N,SA_Position(sp,sz)-P));
+        // Algebraically equivalent to abs(dot(unitNormal, sampleP-centerP)).
+        float residual;
+        [branch] if(fast)
+            residual=abs((sz-z)+sz*dot(gradient,float2(sp-p)))*invPlaneLength;
+        else
+            residual=abs(dot(N,SA_Position(sp,sz)-P));
         float w=spatial*SA_PlaneWeight(residual,tolerance);
         sum+=saHorizontal.Load(int3(q,0))*w; weight+=w;
     }
     // Gracefully fade out if no reliable representative exists for a thin surface.
     return lerp(1.0f,sum/max(weight,1e-6f),smoothstep(0.0f,0.05f,weight));
+}
+
+float4 PSSolidComposite(float4 pos:SV_Position):SV_Target
+{
+    return SA_EvaluateComposite(int2(pos.xy));
+}
+
+// The full-compute path shares the exact pixel-shader evaluation functions.
+// Distinct typed UAVs match the underlying resource formats.
+RWTexture2D<float3> saHdrPacked : register(u1, space5);
+RWTexture2D<float> saDepthOutput : register(u2, space5);
+RWTexture2D<float4> saHdrRGBA : register(u3, space5);
+[numthreads(8,8,1)]
+void CSSolidDepth(uint3 id : SV_DispatchThreadID)
+{
+    int2 p=int2(id.xy);
+    if(any(p>=SA_Tile()*4)) return;
+    saDepthOutput[p]=SA_EvaluateDepth(p);
+}
+[numthreads(8,8,1)]
+void CSSolidAngle(uint3 id : SV_DispatchThreadID)
+{
+    int2 p=int2(id.xy);
+    if(any(p>=SA_AOTile()*4)) return;
+    saFilterOutput[p]=SA_EvaluateAngle(p);
+}
+[numthreads(8,8,1)]
+void CSSolidCompositePacked(uint3 id : SV_DispatchThreadID)
+{
+    int2 p=int2(id.xy);
+    if(!SA_Inside(p)) return;
+    float4 ao=SA_EvaluateComposite(p);
+    if(saDebug!=0.0f) saHdrPacked[p]=ao.rgb;
+    else if(ao.r<1.0f) saHdrPacked[p]=saHdrPacked[p]*ao.rgb;
+}
+[numthreads(8,8,1)]
+void CSSolidCompositeRGBA(uint3 id : SV_DispatchThreadID)
+{
+    int2 p=int2(id.xy);
+    if(!SA_Inside(p)) return;
+    float4 ao=SA_EvaluateComposite(p);
+    if(saDebug!=0.0f) saHdrRGBA[p]=ao;
+    else saHdrRGBA[p]=float4(saHdrRGBA[p].rgb*ao.rgb,ao.a);
 }

@@ -214,6 +214,15 @@ void DrawUI()
             ImGui::SliderFloat("AO strength", &g_solidAngle.strength, 0.0f, 1.0f, "%.2f");
             ImGui::SliderFloat("AO fade distance", &g_solidAngle.fadeDistance, 1.0f, 200.0f, "%.1f");
             ImGui::SliderInt("Filter radius", &g_solidAngle.filterRadius, 0, 5);
+            ImGui::Checkbox("Compute denoiser (8x8 tiles)", &g_solidAngle.computeDenoiser);
+            ImGui::Checkbox("Fast AO upsampler", &g_solidAngle.fastUpsampler);
+            ImGui::Checkbox("Full compute AO", &g_solidAngle.fullCompute);
+            ImGui::Checkbox("Async compute AO (experimental)", &g_solidAngle.asyncCompute);
+            if (!g_renderer.SupportsAsyncAO()) ImGui::TextDisabled("Dedicated AO compute queue unavailable");
+            else if (!g_solidAngle.fullCompute || !g_solidAngle.computeDenoiser) ImGui::TextDisabled("Async AO requires full compute and compute denoiser");
+            if (!g_renderer.SupportsFullComputeAO()) ImGui::TextDisabled("Typed HDR UAV load/store unavailable: mixed AO path");
+            else if (!g_solidAngle.computeDenoiser) ImGui::TextDisabled("Full compute AO requires compute denoiser enabled");
+            if (!g_renderer.SupportsComputeDenoiser()) ImGui::TextDisabled("R8 UAV unsupported: using pixel denoiser");
             ImGui::Combo("AO diagnostic", &g_solidAngle.debugMode, "Off\0Filtered AO\0Raw AO\0Linear depth\0View normals\0");
             if (ImGui::Button("Reset AO")) g_solidAngle = SolidAngleSettings{};
             ImGui::TextDisabled("Half resolution / full-resolution depth / solid angle");

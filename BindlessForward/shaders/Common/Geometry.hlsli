@@ -69,3 +69,16 @@ VSOut VSMain(uint vid : SV_VertexID)
     o.uv = uv;
     return o;
 }
+
+// Inverted hull: expand along world normals by approximately two screen pixels.
+float4 VSSelectionOutline(uint vid : SV_VertexID) : SV_Position
+{
+    VSOut vertex = VSMain(vid);
+    float3 normal = normalize(vertex.normal);
+    float amount = max(vertex.pos.w, 0.0f) * asfloat(gDraw.shadowCascade);
+    return CameraClipPosition(float4(vertex.worldPos + normal * amount, 1.0f));
+}
+float4 PSSelectionOutline() : SV_Target
+{
+    return float4(1.0f, 0.32f, 0.035f, 1.0f);
+}

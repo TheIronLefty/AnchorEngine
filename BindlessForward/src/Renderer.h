@@ -9,7 +9,7 @@ struct DirectionalLightSettings
 {
     float azimuthDegrees = 127.9f;
     float elevationDegrees = 60.3f;
-    float intensity = 2.0f;
+    float intensity = 10.0f;
     DirectX::XMFLOAT3 color = {1.0f, 0.96f, 0.88f};
     bool atmosphereEnabled = true;
     float skyIntensity = 1.0f;
@@ -19,7 +19,7 @@ struct DirectionalLightSettings
     bool glassReflections = true; // artistic glass approximation for BLEND materials
 };
 
-// Directional cascaded shadow maps. Bias values are receiver-side, in shadow texels.
+// Directional cascaded shadow maps. Legacy bias values are in shadow texels.
 struct ShadowSettings
 {
     bool enabled = true;
@@ -32,8 +32,13 @@ struct ShadowSettings
     float distanceFade = 0.10f;
     float depthBias = 1.0f;
     float slopeBias = 2.0f;
+    int biasMode = 1; // 0 legacy, 1 receiver plane, 2 rasterizer caster bias
+    float biasPrecision = 100.0f; // normalized depth epsilon in millionths
+    float planeSlopeLimit = 32.0f; // max depth gradient per texel, in world texel units
+    bool planeTowardLightOnly = true;
+    int casterBiasPreset = 1; // 0 tight (half bound), 1 conservative (full bound)
     float strength = 1.0f;
-    bool cacheEnabled = true;
+    bool cacheEnabled = false;
     float cachePadding = 0.15f; // extra half-width for camera motion, not extra texture memory
     int cacheMaxAge = 0;        // 0 = reuse indefinitely while coverage remains valid
 };
@@ -51,9 +56,9 @@ struct SolidAngleSettings
     bool computeDenoiser = true;
     bool fastUpsampler = true;
     bool fullCompute = true;
-    bool asyncCompute = false;
+    bool asyncCompute = true;
     bool depthPrepass = true;
-    int indirectAOMode = 4; // 0 legacy; 1 diffuse; 2 Frostbite; 3 bent; 4 both; 5/6 diagnostics
+    int indirectAOMode = 0; // 0 legacy; 1 diffuse; 2 Frostbite; 3 bent; 4 both; 5/6 diagnostics
     int debugMode = 0;      // 0 off, 1 filtered, 2 raw, 3 depth, 4 normals
 };
 
@@ -125,6 +130,20 @@ class Renderer
         return shadowTriangles_;
     }
     // Editor transforms only update CPU draw metadata; geometry stays resident.
+    UINT64 EditorTextureHandle(size_t index, bool redOnly = false) const
+    {
+        if (index >= editorTextureSlots_.size())
+            return 0;
+        const UINT slot = redOnly ? editorOcclusionSlots_[index] : editorTextureSlots_[index];
+        if (slot >= kMaxTextures)
+            return 0;
+        return srvHeap_->GetGPUDescriptorHandleForHeapStart().ptr + UINT64(slot) * srvInc_;
+    }
+    D3D12_RESOURCE_DESC EditorTextureDesc(size_t index) const
+    {
+        if (index >= editorTextureSlots_.size()) return {};
+        return resources_[editorTextureSlots_[index]]->GetDesc();
+    }
     size_t EditorDrawCount() const
     {
         return draws_.size();
@@ -132,6 +151,7 @@ class Renderer
     DirectX::XMFLOAT4X4 EditorWorld(size_t index) const;
     DirectX::XMFLOAT3 EditorCenter(size_t index) const;
     void EditorSetWorld(size_t index, const DirectX::XMFLOAT4X4& world);
+    void EditorSetSelection(std::vector<size_t> indices) { editorSelection_ = std::move(indices); }
     void Render(DirectX::FXMMATRIX view, const DirectX::XMFLOAT3& camPos);
 
     void SetVSync(bool on)
@@ -207,7 +227,7 @@ class Renderer
         const void* data, UINT64 bytes, Uploads& uploads,
         D3D12_RESOURCE_STATES finalState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
                                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-    UINT CreateTexture(const TextureData& tex, Uploads& uploads); // returns heap slot
+    UINT CreateTexture(const TextureData& tex, Uploads& uploads, DXGI_FORMAT requestedFormat = DXGI_FORMAT_UNKNOWN); // returns heap slot
     D3D12_CPU_DESCRIPTOR_HANDLE SrvCpu(UINT heapSlot) const;
 
     UINT width_ = 0, height_ = 0;
@@ -275,12 +295,18 @@ class Renderer
     HANDLE fenceEvent_ = nullptr;
     ComPtr<ID3D12RootSignature> rootSig_, shadowRootSig_;
     ComPtr<ID3D12PipelineState> psoShadow_, psoShadowMask_;
+    // [bias preset][filter mode][opaque/masked]; immutable rasterizer state.
+    ComPtr<ID3D12PipelineState> psoShadowCasterBias_[2][3][2];
     ComPtr<ID3D12PipelineState> psoSky_;
     ComPtr<ID3D12PipelineState> pso_;      // opaque + mask
+    std::vector<size_t> editorSelection_;
+    ComPtr<ID3D12PipelineState> psoOutline_;
     ComPtr<ID3D12PipelineState> psoBlend_; // alpha blended, depth test on / depth writes off
 
     // Scene
     std::vector<ComPtr<ID3D12Resource>> resources_; // keeps GPU resources alive
+    std::vector<UINT> editorTextureSlots_;
+    std::vector<UINT> editorOcclusionSlots_;
     ComPtr<ID3D12Resource> materialBuf_;
     std::vector<Draw> draws_;
     UINT texCount_ = 0, bufCount_ = 0;

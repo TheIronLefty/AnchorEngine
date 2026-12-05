@@ -15,6 +15,8 @@
         fc.shadowCascadeCount = shadowCascadeCount_;
         fc.shadowFilterMode = static_cast<uint32_t>(sh.filterMode);
         fc.shadowParams = {1.0f / float(shadowResolution_), sh.depthBias, sh.slopeBias, sh.strength};
+        fc.shadowBiasOptions = {float(sh.biasMode), sh.biasPrecision * 1e-6f,
+                                sh.planeSlopeLimit, sh.planeTowardLightOnly ? 1.0f : 0.0f};
         fc.shadowBlend = sh.cascadeBlend;
         fc.shadowFade = sh.distanceFade;
 

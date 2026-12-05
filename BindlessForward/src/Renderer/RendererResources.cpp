@@ -1,4 +1,76 @@
 #include "RendererInternal.h"
+#include <d3d11.h>
+#include <DirectXTex.h>
+#include <chrono>
+#include <cstdio>
+#include <filesystem>
+#include <bcrypt.h>
+#pragma comment(lib, "bcrypt.lib")
+#pragma comment(lib, "DirectXTex.lib")
+#pragma comment(lib, "d3d11.lib")
+
+namespace
+{
+// The importer is synchronous; the immediate context is used only here.
+ID3D11Device* GetCompressionDevice(IDXGIFactory6* factory, ID3D12Device* rendererDevice)
+{
+    static ComPtr<ID3D11Device> device;
+    static LUID adapterLuid = {};
+    static bool attempted = false;
+    const LUID luid = rendererDevice->GetAdapterLuid();
+    if (!attempted || luid.LowPart != adapterLuid.LowPart || luid.HighPart != adapterLuid.HighPart)
+    {
+        device.Reset();
+        attempted = true;
+        adapterLuid = luid;
+        ComPtr<IDXGIAdapter> adapter;
+        HRESULT hr = factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(&adapter));
+        if (SUCCEEDED(hr))
+        {
+            const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_0 };
+            hr = D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+                                   0, levels, 1, D3D11_SDK_VERSION,
+                                   device.GetAddressOf(), nullptr, nullptr);
+        }
+        if (FAILED(hr))
+        {
+            device.Reset();
+            OutputDebugStringA("Texture compression: D3D11 unavailable; using CPU.\n");
+        }
+    }
+    return device.Get();
+}
+
+// Cache key includes the decoded pixels, dimensions, format and encoder revision.
+std::filesystem::path TextureCachePath(const TextureData& t, DXGI_FORMAT format)
+{
+    BCRYPT_ALG_HANDLE algorithm = nullptr;
+    if (BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0)
+        return {};
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    unsigned char digest[32] = {};
+    uint32_t header[] = {1, t.width, t.height, uint32_t(format), uint32_t(t.srgb)};
+    bool ok = BCryptCreateHash(algorithm, &hash, nullptr, 0, nullptr, 0, 0) >= 0;
+    if (ok)
+        ok = BCryptHashData(hash, reinterpret_cast<PUCHAR>(header), sizeof(header), 0) >= 0 &&
+             t.pixels.size() <= ULONG_MAX / sizeof(uint32_t) &&
+             BCryptHashData(hash, reinterpret_cast<PUCHAR>(const_cast<uint32_t*>(t.pixels.data())),
+                            ULONG(t.pixels.size() * sizeof(uint32_t)), 0) >= 0 &&
+             BCryptFinishHash(hash, digest, sizeof(digest), 0) >= 0;
+    if (hash) BCryptDestroyHash(hash);
+    BCryptCloseAlgorithmProvider(algorithm, 0);
+    if (!ok) return {};
+    std::wstring name;
+    for (unsigned char byte : digest)
+    {
+        constexpr wchar_t hex[] = L"0123456789abcdef";
+        name += hex[byte >> 4];
+        name += hex[byte & 15];
+    }
+    return std::filesystem::path(L"TextureCache") / (name + L".dds");
+}
+}
+
 
 D3D12_CPU_DESCRIPTOR_HANDLE Renderer::SrvCpu(UINT heapSlot) const
 {
@@ -221,66 +293,131 @@ ComPtr<ID3D12Resource> Renderer::CreateDefaultBuffer(const void* data, UINT64 by
     return buf;
 }
 
-UINT Renderer::CreateTexture(const TextureData& t, Uploads& uploads)
+UINT Renderer::CreateTexture(const TextureData& t, Uploads& uploads, DXGI_FORMAT requestedFormat)
 {
     if (texCount_ >= kMaxTextures)
         throw std::runtime_error("Out of bindless texture slots.");
 
-    // Build mip levels on the CPU. Color textures are averaged in linear light;
-    // normal/metallic-roughness/occlusion textures remain in linear data space.
-    std::vector<std::vector<uint32_t>> mips;
-    std::vector<UINT> mw, mh;
-    mips.push_back(t.pixels);
-    mw.push_back(t.width);
-    mh.push_back(t.height);
-    while (mw.back() > 1 || mh.back() > 1)
+    const DXGI_FORMAT sourceFormat = t.srgb ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM;
+    // D3D12 requires block-aligned base dimensions for BC resources.
+    bool canCompress = requestedFormat != DXGI_FORMAT_UNKNOWN &&
+                             t.width % 4 == 0 && t.height % 4 == 0;
+    DXGI_FORMAT textureFormat = canCompress ? requestedFormat : sourceFormat;
+    DirectX::ScratchImage mipChain, compressed;
+    const auto cachePath = canCompress ? TextureCachePath(t, textureFormat) : std::filesystem::path{};
+    size_t expectedMipCount = 1;
+    for (UINT size = std::max(t.width, t.height); size > 1; size /= 2) ++expectedMipCount;
+    bool cacheHit = false;
+    if (!cachePath.empty())
     {
-        const UINT pw = mw.back(), ph = mh.back();
-        const UINT nw = std::max(1u, pw / 2), nh = std::max(1u, ph / 2);
-        std::vector<uint32_t> next(size_t(nw) * nh);
-        const std::vector<uint32_t>& src = mips.back();
-        for (UINT y = 0; y < nh; ++y)
+        DirectX::TexMetadata metadata = {};
+        cacheHit = SUCCEEDED(DirectX::LoadFromDDSFile(cachePath.c_str(), DirectX::DDS_FLAGS_NONE,
+                                                     &metadata, compressed)) &&
+                   metadata.width == t.width && metadata.height == t.height &&
+                   metadata.format == textureFormat && metadata.arraySize == 1 &&
+                   metadata.mipLevels == expectedMipCount &&
+                   metadata.dimension == DirectX::TEX_DIMENSION_TEXTURE2D;
+    }
+    if (!cacheHit)
+    {
+        DirectX::Image source = {};
+        source.width = t.width;
+        source.height = t.height;
+        source.format = sourceFormat;
+        source.rowPitch = size_t(t.width) * 4;
+        source.slicePitch = source.rowPitch * t.height;
+        source.pixels = reinterpret_cast<uint8_t*>(const_cast<uint32_t*>(t.pixels.data()));
+        if (expectedMipCount == 1)
+            CHECK(mipChain.InitializeFromImage(source));
+        else
+            CHECK(DirectX::GenerateMipMaps(source, DirectX::TEX_FILTER_DEFAULT, 0, mipChain));
+        if (textureFormat == DXGI_FORMAT_BC5_UNORM)
         {
-            for (UINT x = 0; x < nw; ++x)
+            // Normalize averaged tangent-space normals before discarding Z.
+            for (size_t level = 1; level < mipChain.GetImageCount(); ++level)
             {
-                float acc[4] = {0, 0, 0, 0};
-                for (UINT dy = 0; dy < 2; ++dy)
-                {
-                    for (UINT dx = 0; dx < 2; ++dx)
+                const auto* mip = mipChain.GetImage(level, 0, 0);
+                for (size_t y = 0; y < mip->height; ++y)
+                    for (size_t x = 0; x < mip->width; ++x)
                     {
-                        const UINT sx = std::min(x * 2 + dx, pw - 1);
-                        const UINT sy = std::min(y * 2 + dy, ph - 1);
-                        const uint32_t px = src[size_t(sy) * pw + sx];
-                        for (int c = 0; c < 4; ++c)
+                        auto* pixel = mip->pixels + y * mip->rowPitch + x * 4;
+                        float nx = pixel[0] / 127.5f - 1.0f;
+                        float ny = pixel[1] / 127.5f - 1.0f;
+                        float nz = pixel[2] / 127.5f - 1.0f;
+                        float length = std::sqrt(nx*nx + ny*ny + nz*nz);
+                        if (length > 1e-6f)
                         {
-                            float value = float((px >> (8 * c)) & 0xFFu) * (1.0f / 255.0f);
-                            if (t.srgb && c < 3)
-                                value = SrgbToLinear(value);
-                            acc[c] += value;
+                            pixel[0] = uint8_t(std::lround((nx / length * 0.5f + 0.5f) * 255.0f));
+                            pixel[1] = uint8_t(std::lround((ny / length * 0.5f + 0.5f) * 255.0f));
                         }
                     }
-                }
-                uint32_t packed = 0;
-                for (int c = 0; c < 4; ++c)
-                {
-                    float value = acc[c] * 0.25f;
-                    if (t.srgb && c < 3)
-                        value = LinearToSrgb(value);
-                    const uint32_t byteValue =
-                        (uint32_t)std::lround(std::max(0.0f, std::min(value, 1.0f)) * 255.0f);
-                    packed |= byteValue << (8 * c);
-                }
-                next[size_t(y) * nw + x] = packed;
             }
         }
-        mips.push_back(std::move(next));
-        mw.push_back(nw);
-        mh.push_back(nh);
+        if (canCompress)
+        {
+            auto flags = DirectX::TEX_COMPRESS_PARALLEL;
+            if (textureFormat == DXGI_FORMAT_BC7_UNORM || textureFormat == DXGI_FORMAT_BC7_UNORM_SRGB)
+                flags = DirectX::TEX_COMPRESS_FLAGS(flags | DirectX::TEX_COMPRESS_BC7_QUICK);
+            const bool isBC7 = textureFormat == DXGI_FORMAT_BC7_UNORM ||
+                               textureFormat == DXGI_FORMAT_BC7_UNORM_SRGB;
+            const auto start = std::chrono::steady_clock::now();
+            HRESULT compressionResult = E_FAIL;
+            bool usedGpu = false;
+            if (isBC7)
+            {
+                if (auto* device = GetCompressionDevice(factory_.Get(), dev_.Get()))
+                {
+                    compressionResult = DirectX::Compress(
+                        device, mipChain.GetImages(), mipChain.GetImageCount(),
+                        mipChain.GetMetadata(), textureFormat,
+                        DirectX::TEX_COMPRESS_BC7_QUICK, 1.0f, compressed);
+                    usedGpu = SUCCEEDED(compressionResult);
+                    if (!usedGpu)
+                        OutputDebugStringA("Texture compression: GPU BC7 failed; retrying on CPU.\n");
+                }
+            }
+            if (!usedGpu)
+            {
+                compressed.Release();
+                compressionResult = DirectX::Compress(
+                    mipChain.GetImages(), mipChain.GetImageCount(),
+                    mipChain.GetMetadata(), textureFormat, flags, 0.5f, compressed);
+                if (compressionResult == E_NOTIMPL)
+                {
+                    compressed.Release();
+                    compressionResult = DirectX::Compress(
+                        mipChain.GetImages(), mipChain.GetImageCount(),
+                        mipChain.GetMetadata(), textureFormat,
+                        isBC7 ? DirectX::TEX_COMPRESS_BC7_QUICK : DirectX::TEX_COMPRESS_DEFAULT,
+                        0.5f, compressed);
+                }
+            }
+            const double elapsedMs = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - start).count();
+            char message[192];
+            std::snprintf(message, sizeof(message),
+                          "Texture compression: %u x %u, DXGI %u, %s, %.1f ms, hr=0x%08lX\n",
+                          t.width, t.height, unsigned(textureFormat), usedGpu ? "GPU" : "CPU",
+                          elapsedMs, static_cast<unsigned long>(compressionResult));
+            OutputDebugStringA(message);
+            if (FAILED(compressionResult))
+            {
+                canCompress = false;
+                textureFormat = sourceFormat;
+            }
+            if (canCompress && !cachePath.empty())
+            {
+                std::error_code error;
+                std::filesystem::create_directories(cachePath.parent_path(), error);
+                if (!error)
+                    DirectX::SaveToDDSFile(compressed.GetImages(), compressed.GetImageCount(),
+                                           compressed.GetMetadata(), DirectX::DDS_FLAGS_NONE, cachePath.c_str());
+            }
+        }
     }
-    const UINT nm = (UINT)mips.size();
-
+    const auto& image = canCompress ? compressed : mipChain;
+    const UINT nm = UINT(image.GetMetadata().mipLevels);
     ComPtr<ID3D12Resource> tex;
-    const DXGI_FORMAT textureFormat = t.srgb ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM;
     D3D12_RESOURCE_DESC td = Tex2DDesc(textureFormat, t.width, t.height, (UINT16)nm);
     D3D12_HEAP_PROPERTIES hp = HeapProps(D3D12_HEAP_TYPE_DEFAULT);
     CHECK(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COPY_DEST,
@@ -298,7 +435,8 @@ UINT Renderer::CreateTexture(const TextureData& t, Uploads& uploads)
     for (UINT i = 0; i < nm; ++i)
         for (UINT r = 0; r < rows[i]; ++r)
             std::memcpy(mapped + fp[i].Offset + size_t(r) * fp[i].Footprint.RowPitch,
-                        &mips[i][size_t(r) * mw[i]], size_t(mw[i]) * 4);
+                        image.GetImage(i, 0, 0)->pixels + size_t(r) * image.GetImage(i, 0, 0)->rowPitch,
+                        size_t(rowBytes[i]));
     up->Unmap(0, nullptr);
 
     for (UINT i = 0; i < nm; ++i)

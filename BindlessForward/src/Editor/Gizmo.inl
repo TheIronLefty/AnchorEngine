@@ -224,6 +224,7 @@ void DrawGizmo()
                                  : "Scale");
     if (!g_looking && !io.WantCaptureMouse && hovered >= 0 && ImGui::IsMouseClicked(0))
     {
+        g_gizmoConsumedClick = true;
         g_drag = {};
         g_drag.selection = g_selection;
         g_drag.operation = operation;
@@ -335,4 +336,65 @@ void DrawGizmo()
         XMStoreFloat4x4(&world, XMLoadFloat4x4(&entry.second) * delta);
         g_renderer.EditorSetWorld(entry.first, world);
     }
+}
+
+// Click-only raycast. Local-space bounds reject most meshes before triangle tests.
+void PickViewportObject()
+{
+    const ImGuiIO& io = ImGui::GetIO();
+    if (!ImGui::IsMouseClicked(0) || io.WantCaptureMouse || g_looking ||
+        g_gizmoDragging || g_gizmoConsumedClick || io.DisplaySize.x < 1 || io.DisplaySize.y < 1)
+        return;
+    if (io.MousePos.x < 0 || io.MousePos.y < 0 ||
+        io.MousePos.x >= io.DisplaySize.x || io.MousePos.y >= io.DisplaySize.y)
+        return;
+
+    const XMMATRIX view = XMMatrixLookToLH(XMLoadFloat3(&g_cam.pos), g_cam.Forward(),
+                                           XMVectorSet(0, 1, 0, 0));
+    const XMMATRIX projection = XMMatrixPerspectiveFovLH(XM_PIDIV4,
+        io.DisplaySize.x / io.DisplaySize.y, 0.1f, 300.0f);
+    const XMMATRIX inverse = XMMatrixInverse(nullptr, view * projection);
+    const float x = 2.0f * io.MousePos.x / io.DisplaySize.x - 1.0f;
+    const float y = 1.0f - 2.0f * io.MousePos.y / io.DisplaySize.y;
+    const XMVECTOR origin = XMVector3TransformCoord(XMVectorSet(x, y, 0, 1), inverse);
+    const XMVECTOR end = XMVector3TransformCoord(XMVectorSet(x, y, 1, 1), inverse);
+    const XMVECTOR ray = end - origin;
+    float nearest = XMVectorGetX(XMVector3Length(ray));
+    const XMVECTOR direction = XMVector3Normalize(ray);
+    int hit = -3;
+    for (size_t i = 0; i < g_pickDrawMeshes.size(); ++i)
+    {
+        const PickMesh& mesh = g_pickMeshes[g_pickDrawMeshes[i]];
+        if (mesh.positions.empty())
+            continue;
+        const auto world = g_renderer.EditorWorld(i);
+        XMVECTOR determinant;
+        const XMMATRIX invWorld = XMMatrixInverse(&determinant, XMLoadFloat4x4(&world));
+        if (fabsf(XMVectorGetX(determinant)) < 1e-12f)
+            continue;
+        const XMVECTOR localOrigin = XMVector3TransformCoord(origin, invWorld);
+        const XMVECTOR localRay = XMVector3TransformNormal(direction, invWorld);
+        const float scale = XMVectorGetX(XMVector3Length(localRay));
+        if (!(scale > 0) || !std::isfinite(scale))
+            continue;
+        const XMVECTOR localDirection = localRay / scale;
+        float distance;
+        if (!mesh.bounds.Intersects(localOrigin, localDirection, distance) ||
+            distance / scale > nearest)
+            continue;
+        for (size_t j = 0; j + 2 < mesh.indices.size(); j += 3)
+        {
+            if (TriangleTests::Intersects(localOrigin, localDirection,
+                XMLoadFloat3(&mesh.positions[mesh.indices[j]]),
+                XMLoadFloat3(&mesh.positions[mesh.indices[j + 1]]),
+                XMLoadFloat3(&mesh.positions[mesh.indices[j + 2]]), distance) &&
+                distance >= 0 && distance / scale < nearest)
+            {
+                nearest = distance / scale;
+                hit = int(i);
+            }
+        }
+    }
+    // Imported primitives belong to one asset; Shift selects a single primitive.
+    g_selection = (hit > 0 && g_hasImported && !io.KeyShift) ? -1 : hit;
 }

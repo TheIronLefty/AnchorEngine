@@ -544,6 +544,8 @@ bool LoadGltf(const std::filesystem::path& path, ModelData& out, std::string* er
         {
             const cgltf_material& src = data->materials[i];
             MaterialData dst;
+            if (src.name)
+                dst.name = src.name;
             if (src.has_pbr_metallic_roughness)
             {
                 dst.baseColorFactor = {src.pbr_metallic_roughness.base_color_factor[0],

@@ -35,8 +35,55 @@ void Renderer::LoadModel(const ModelData& m)
 
     std::vector<UINT> texSlots;
     texSlots.reserve(m.textures.size());
-    for (const TextureData& t : m.textures)
-        texSlots.push_back(CreateTexture(t, uploads));
+    // A shared image must retain every channel needed by its consumers.
+    std::vector<unsigned> roles(m.textures.size(), 0);
+    auto mark = [&](int index, unsigned role)
+    {
+        if (index >= 0 && size_t(index) < roles.size()) roles[index] |= role;
+    };
+    for (const auto& material : m.materials)
+    {
+        mark(material.baseColorTexture, 1);
+        mark(material.emissiveTexture, 1);
+        mark(material.metallicRoughnessTexture, 2);
+        mark(material.normalTexture, 4);
+        mark(material.occlusionTexture, 8);
+    }
+    for (size_t i = 0; i < m.textures.size(); ++i)
+    {
+        const auto& texture = m.textures[i];
+        DXGI_FORMAT format = texture.srgb ? DXGI_FORMAT_BC7_UNORM_SRGB : DXGI_FORMAT_BC7_UNORM;
+        if (!texture.srgb && roles[i] == 4) format = DXGI_FORMAT_BC5_UNORM;
+        if (!texture.srgb && roles[i] == 8) format = DXGI_FORMAT_BC4_UNORM;
+        texSlots.push_back(CreateTexture(texture, uploads, format));
+    }
+
+    editorTextureSlots_ = texSlots;
+    editorOcclusionSlots_.assign(texSlots.size(), kMaxTextures);
+    // All material textures have been allocated. Use spare slots for editor-only
+    // channel views of the same resources, without copying texture memory.
+    for (const MaterialData& material : m.materials)
+    {
+        const int index = material.occlusionTexture;
+        if (index < 0 || size_t(index) >= texSlots.size() ||
+            editorOcclusionSlots_[index] != kMaxTextures || texCount_ >= kMaxTextures)
+            continue;
+        // At this point resources_ contains only textures, in slot order.
+        ID3D12Resource* texture = resources_[texSlots[index]].Get();
+        const auto desc = texture->GetDesc();
+        D3D12_SHADER_RESOURCE_VIEW_DESC view = {};
+        view.Format = desc.Format;
+        view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        view.Texture2D.MipLevels = desc.MipLevels;
+        view.Shader4ComponentMapping = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(
+            D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0,
+            D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0,
+            D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0,
+            D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1);
+        const UINT slot = texCount_++;
+        dev_->CreateShaderResourceView(texture, &view, SrvCpu(slot));
+        editorOcclusionSlots_[index] = slot;
+    }
 
     auto textureSlot = [&](int index, UINT fallback) -> UINT
     {
@@ -67,6 +114,7 @@ void Renderer::LoadModel(const ModelData& m)
         g.emissiveTexture = textureSlot(md.emissiveTexture, whiteSlot);
         g.occlusionTexture = textureSlot(md.occlusionTexture, whiteSlot);
         g.alphaMode = static_cast<uint32_t>(md.alphaMode);
+        g.pad0 = resources_[g.normalTexture]->GetDesc().Format == DXGI_FORMAT_BC5_UNORM ? 1u : 0u;
         mats.push_back(g);
     }
     materialBuf_ = CreateDefaultBuffer(mats.data(), mats.size() * sizeof(GpuMaterial), uploads);

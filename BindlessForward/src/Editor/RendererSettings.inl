@@ -71,8 +71,28 @@ void DrawUI()
                 ImGui::SliderFloat("Split lambda", &g_shadows.splitLambda, 0.0f, 1.0f, "%.2f");
                 ImGui::SliderFloat("Cascade blend", &g_shadows.cascadeBlend, 0.0f, 0.30f, "%.2f");
                 ImGui::SliderFloat("Distance fade", &g_shadows.distanceFade, 0.0f, 0.50f, "%.2f");
-                ImGui::SliderFloat("Depth bias (texels)", &g_shadows.depthBias, 0.0f, 5.0f, "%.2f");
-                ImGui::SliderFloat("Slope bias (texels)", &g_shadows.slopeBias, 0.0f, 8.0f, "%.2f");
+                const char* biasModes[] = {"Legacy receiver bias", "Receiver plane (per texel)",
+                                           "Caster slope bias (hardware)"};
+                ImGui::Combo("Bias method", &g_shadows.biasMode, biasModes, 3);
+                if (g_shadows.biasMode != 2)
+                {
+                    ImGui::SliderFloat("Depth bias (texels)", &g_shadows.depthBias, 0.0f, 5.0f, "%.2f");
+                    ImGui::SliderFloat("Slope bias (texels)", &g_shadows.slopeBias, 0.0f, 8.0f, "%.2f");
+                    if (g_shadows.biasMode == 1)
+                    {
+                        ImGui::TextDisabled("Legacy bias is used only for degenerate receiver planes.");
+                        ImGui::SliderFloat("Plane slope limit", &g_shadows.planeSlopeLimit, 1.0f, 32.0f, "%.1f");
+                        ImGui::Checkbox("Plane correction toward light only", &g_shadows.planeTowardLightOnly);
+                    }
+                }
+                if (g_shadows.biasMode != 0)
+                    ImGui::SliderFloat("Precision epsilon (x1e-6)", &g_shadows.biasPrecision, 0.0f, 100.0f, "%.1f");
+                if (g_shadows.biasMode == 2)
+                {
+                    const char* presets[] = {"Tight (0.5x bound)", "Conservative (1x bound)"};
+                    ImGui::Combo("Caster bias preset", &g_shadows.casterBiasPreset, presets, 2);
+                    ImGui::TextDisabled("Changing caster bias or filter refreshes cached cascades.");
+                }
                 ImGui::SliderFloat("Shadow strength", &g_shadows.strength, 0.0f, 1.0f, "%.2f");
                 float mib = float(g_shadows.resolution) * float(g_shadows.resolution) *
                             float(g_shadows.cascadeCount) * 4.0f / (1024.0f * 1024.0f);

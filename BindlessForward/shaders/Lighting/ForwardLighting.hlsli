@@ -12,6 +12,17 @@ int SA_IndirectMode();
 float4 PSMain(VSOut i) : SV_Target
 {
     const float PI = 3.14159265359f;
+    // Evaluate derivatives before alpha discard or divergent lighting branches.
+    // A face plane, not a smoothed/normal-mapped shading normal, represents
+    // the actual depth rasterized into the shadow map.
+    float3 receiverPlaneNormal = i.normal;
+    [branch] if (gShadowCascadeCount != 0u && gShadowBiasOptions.x == 1.0f)
+    {
+        float3 faceNormal = cross(ddx_fine(i.worldPos), ddy_fine(i.worldPos));
+        float lengthSquared = dot(faceNormal, faceNormal);
+        if (lengthSquared > 1e-20f)
+            receiverPlaneNormal = faceNormal * rsqrt(lengthSquared);
+    }
     Material m = gMaterials[gDraw.materialIndex];
 
     float4 baseSample = gTextures[m.baseColorTexture].Sample(gSampler, i.uv);
@@ -28,6 +39,8 @@ float4 PSMain(VSOut i) : SV_Target
     if (m.normalTexture != kFlatNormalTexture)
     {
         float3 mapped = gTextures[m.normalTexture].Sample(gSampler, i.uv).xyz * 2.0f - 1.0f;
+        if (m._pad0 != 0)
+            mapped.z = sqrt(saturate(1.0f - dot(mapped.xy, mapped.xy)));
         mapped.xy *= m.normalScale;
         N = ApplyNormalMap(N, i.worldPos, i.uv, normalize(mapped));
     }
@@ -110,7 +123,7 @@ float4 PSMain(VSOut i) : SV_Target
     float3 directRadiance = gLightColor * gLightIntensity;
     float visibility = 1.0f;
     [branch] if (NdotL > 0.0f && gLightIntensity > 0.0f) visibility =
-        DirectionalShadow(i.worldPos, dot(geometricN, L));
+        DirectionalShadow(i.worldPos, dot(geometricN, L), receiverPlaneNormal);
     float3 directScale = directRadiance * (NdotL * visibility);
     float3 diffuseLighting = diffuse * directScale + ambientDiffuse;
     float3 specularLighting = specular * directScale + ambientSpecular;

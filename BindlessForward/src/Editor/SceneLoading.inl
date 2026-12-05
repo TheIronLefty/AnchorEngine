@@ -52,6 +52,31 @@ void ApplyScene(const ModelData* imported, const std::string& name)
     g_draws = md.nodes.size();
 
     g_renderer.LoadModel(md); // exceptions here are fatal (handled in wWinMain)
+    g_inspectorMaterials = md.materials;
+    g_inspectorTextures.clear();
+    g_inspectorDrawMaterials.clear();
+    for (const TextureData& texture : md.textures)
+        g_inspectorTextures.push_back({texture.width, texture.height, texture.srgb});
+    for (const NodeData& node : md.nodes)
+        g_inspectorDrawMaterials.push_back(node.material);
+    g_pickMeshes.clear();
+    g_pickMeshes.resize(md.meshes.size());
+    g_pickDrawMeshes.clear();
+    for (const NodeData& node : md.nodes)
+    {
+        const size_t meshIndex = size_t(node.mesh);
+        g_pickDrawMeshes.push_back(meshIndex);
+        PickMesh& pick = g_pickMeshes[meshIndex];
+        if (!pick.positions.empty())
+            continue;
+        MeshData& mesh = md.meshes[meshIndex];
+        for (const Vertex& vertex : mesh.vertices)
+            pick.positions.push_back(vertex.pos);
+        pick.indices = std::move(mesh.indices);
+        if (!pick.positions.empty())
+            BoundingBox::CreateFromPoints(pick.bounds, pick.positions.size(),
+                                          pick.positions.data(), sizeof(XMFLOAT3));
+    }
     g_sceneName = name;
     g_hasImported = imported != nullptr;
     g_undo.clear();

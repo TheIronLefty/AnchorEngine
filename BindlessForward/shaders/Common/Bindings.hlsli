@@ -40,6 +40,7 @@ cbuffer Frame : register(b1)
     float4 gSkyZenith, gSkyHorizon, gSkyGround, gSkySun;
     float4 gSkyParams;
     float4 gSkyRight, gSkyUp, gSkyForward;
+    float4 gShadowBiasOptions; // mode, normalized epsilon, plane slope limit, toward-light-only
 };
 
 struct Material
@@ -68,3 +69,4 @@ SamplerState gSampler : register(s0);
 Texture2DArray<float> gShadowMap : register(t0, space3);
 SamplerComparisonState gShadowPCF : register(s1);
 SamplerComparisonState gShadowPoint : register(s2);
+SamplerState gShadowGather : register(s3); // unfiltered depth gather, white border

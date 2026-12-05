@@ -135,6 +135,7 @@ enum class MaterialAlphaMode : uint32_t
 // ModelData::textures; -1 selects the renderer's default texture.
 struct MaterialData
 {
+    std::string name;
     DirectX::XMFLOAT4 baseColorFactor = {1, 1, 1, 1};
     DirectX::XMFLOAT3 emissiveFactor = {0, 0, 0};
     float metallicFactor = 1.0f;

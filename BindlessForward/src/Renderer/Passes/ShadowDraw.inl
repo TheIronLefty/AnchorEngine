@@ -25,7 +25,10 @@
             // Opaque first, then alpha-mask; skip BLEND (no binary glass shadows).
             for (int mask = 0; mask < 2; ++mask)
             {
-                cmd_->SetPipelineState(mask ? psoShadowMask_.Get() : psoShadow_.Get());
+                auto* shadowPSO = mask ? psoShadowMask_.Get() : psoShadow_.Get();
+                if (sh.biasMode == 2)
+                    shadowPSO = psoShadowCasterBias_[sh.casterBiasPreset][sh.filterMode][mask].Get();
+                cmd_->SetPipelineState(shadowPSO);
                 for (size_t i = 0; i < draws_.size(); ++i)
                 {
                     const Draw& d = draws_[i];

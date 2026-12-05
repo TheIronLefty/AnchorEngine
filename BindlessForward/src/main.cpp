@@ -6,6 +6,7 @@
 #include <commdlg.h>
 
 #include <cfloat>
+#include <DirectXCollision.h>
 #include <cmath>
 #include <vector>
 #include <utility>
@@ -199,6 +200,20 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow)
                 g_renderer.BeginUI();
                 g_numericEditing = false;
                 DrawUI();
+                // Viewport gizmo shortcuts: do not interrupt text editing or an active drag.
+                const ImGuiIO& shortcutIO = ImGui::GetIO();
+                if (GetForegroundWindow() == hwnd && !shortcutIO.WantCaptureKeyboard &&
+                    !shortcutIO.WantTextInput && !ImGui::IsAnyItemActive() &&
+                    !shortcutIO.KeyCtrl && !shortcutIO.KeyAlt && !shortcutIO.KeyShift &&
+                    !shortcutIO.KeySuper && !g_gizmoDragging && !g_looking)
+                {
+                    if (ImGui::IsKeyPressed(ImGuiKey_1, false))
+                        g_operation = 0; // Move
+                    else if (ImGui::IsKeyPressed(ImGuiKey_2, false))
+                        g_operation = 1; // Rotate
+                    else if (ImGui::IsKeyPressed(ImGuiKey_3, false))
+                        g_operation = 2; // Scale
+                }
                 DrawOutliner();
                 if (ImGui::GetIO().KeyCtrl && !ImGui::GetIO().WantTextInput && !ImGui::IsAnyItemActive())
                 {
@@ -212,7 +227,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow)
                     else if (ImGui::IsKeyPressed(ImGuiKey_Y, false))
                         RedoTransform();
                 }
+                g_gizmoConsumedClick = false;
                 DrawGizmo();
+                PickViewportObject();
+                g_renderer.EditorSetSelection(g_outlineEnabled ? SelectedDraws() : std::vector<size_t>{});
                 g_renderer.SetDirectionalLight(g_directionalLight);
                 g_renderer.SetShadows(g_shadows);
                 g_renderer.SetSolidAngle(g_solidAngle);

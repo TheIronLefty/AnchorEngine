@@ -46,7 +46,7 @@ void Renderer::CreatePipeline()
     p[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     p[5].DescriptorTable = {1, &shadowRange};
     p[5].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-    D3D12_STATIC_SAMPLER_DESC samplers[3] = {ss, ss, ss};
+    D3D12_STATIC_SAMPLER_DESC samplers[4] = {ss, ss, ss, ss};
     samplers[1].Filter = D3D12_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT;
     samplers[1].AddressU = samplers[1].AddressV = samplers[1].AddressW = D3D12_TEXTURE_ADDRESS_MODE_BORDER;
     samplers[1].ComparisonFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
@@ -57,7 +57,13 @@ void Renderer::CreatePipeline()
     samplers[2].Filter = D3D12_FILTER_COMPARISON_MIN_MAG_MIP_POINT;
     samplers[2].ShaderRegister = 2;
 
-    D3D12_ROOT_SIGNATURE_DESC rs = {6, p, 3, samplers, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    // Gather uses an ordinary sampler: the receiver compares each texel itself.
+    samplers[3] = samplers[2];
+    samplers[3].Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+    samplers[3].ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+    samplers[3].ShaderRegister = 3;
+
+    D3D12_ROOT_SIGNATURE_DESC rs = {6, p, 4, samplers, D3D12_ROOT_SIGNATURE_FLAG_NONE};
     ComPtr<ID3DBlob> blob, err;
     if (FAILED(D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &err)))
         throw std::runtime_error(std::string("Root signature: ") +
@@ -136,6 +142,16 @@ void Renderer::CreatePipeline()
     d.SampleDesc.Count = 1;
     CHECK(dev_->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pso_)));
 
+    auto outlineVS = CompileShader(path, "VSSelectionOutline", "vs_5_1");
+    auto outlinePS = CompileShader(path, "PSSelectionOutline", "ps_5_1");
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC outline = d;
+    outline.VS = {outlineVS->GetBufferPointer(), outlineVS->GetBufferSize()};
+    outline.PS = {outlinePS->GetBufferPointer(), outlinePS->GetBufferSize()};
+    outline.RasterizerState.CullMode = D3D12_CULL_MODE_FRONT;
+    outline.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+    outline.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+    CHECK(dev_->CreateGraphicsPipelineState(&outline, IID_PPV_ARGS(&psoOutline_)));
+
     // Camera depth prepass: match forward culling, viewport, and depth format.
     auto depthVS = CompileShader(path, "VSDepthOpaque", "vs_5_1");
     auto depthMaskVS = CompileShader(path, "VSDepthMask", "vs_5_1");
@@ -213,6 +229,31 @@ void Renderer::CreatePipeline()
     shadow.VS = {shadowVS->GetBufferPointer(), shadowVS->GetBufferSize()};
     shadow.PS = {shadowPS->GetBufferPointer(), shadowPS->GetBufferSize()};
     CHECK(dev_->CreateGraphicsPipelineState(&shadow, IID_PPV_ARGS(&psoShadowMask_)));
+
+    // Orthographic shadow depths are linear. Hardware slope bias uses
+    // max(abs(dz/dx), abs(dz/dy)); the conservative L1 footprint bounds
+    // are 1, 2 and 6 texels for point, bilinear and 6x6 tent PCF.
+    // A fixed normalized depth clamp prevents runaway bias on steep casters.
+    const float footprintBounds[] = {1.0f, 2.0f, 6.0f};
+    for (int preset = 0; preset < 2; ++preset)
+    {
+        for (int filter = 0; filter < 3; ++filter)
+        {
+            auto biased = shadow;
+            biased.RasterizerState.DepthBias = 0;
+            biased.RasterizerState.SlopeScaledDepthBias = footprintBounds[filter] *
+                                                         (preset == 0 ? 0.5f : 1.0f);
+            biased.RasterizerState.DepthBiasClamp = 0.005f;
+            biased.VS = {shadowOpaqueVS->GetBufferPointer(), shadowOpaqueVS->GetBufferSize()};
+            biased.PS = {};
+            CHECK(dev_->CreateGraphicsPipelineState(&biased,
+                IID_PPV_ARGS(&psoShadowCasterBias_[preset][filter][0])));
+            biased.VS = {shadowVS->GetBufferPointer(), shadowVS->GetBufferSize()};
+            biased.PS = {shadowPS->GetBufferPointer(), shadowPS->GetBufferSize()};
+            CHECK(dev_->CreateGraphicsPipelineState(&biased,
+                IID_PPV_ARGS(&psoShadowCasterBias_[preset][filter][1])));
+        }
+    }
 
     D3D12_DESCRIPTOR_RANGE hdrRange = {};
     hdrRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;

@@ -52,13 +52,22 @@ void Renderer::SetShadows(const ShadowSettings& settings)
     sh.distanceFade = clamp(sh.distanceFade, 0.10f, 0.0f, 0.50f);
     sh.depthBias = clamp(sh.depthBias, 0.6f, 0.0f, 20.0f);
     sh.slopeBias = clamp(sh.slopeBias, 1.5f, 0.0f, 20.0f);
+    sh.biasMode = std::max(0, std::min(2, sh.biasMode));
+    sh.biasPrecision = clamp(sh.biasPrecision, 2.0f, 0.0f, 100.0f);
+    sh.planeSlopeLimit = clamp(sh.planeSlopeLimit, 12.0f, 1.0f, 32.0f);
+    sh.casterBiasPreset = std::max(0, std::min(1, sh.casterBiasPreset));
     sh.strength = clamp(sh.strength, 1.0f, 0.0f, 1.0f);
     sh.cachePadding = clamp(sh.cachePadding, 0.15f, 0.0f, 0.5f);
     sh.cacheMaxAge = std::max(0, std::min(600, sh.cacheMaxAge));
     if (old.resolution != sh.resolution || old.cascadeCount != sh.cascadeCount ||
         old.distance != sh.distance || old.splitLambda != sh.splitLambda ||
         old.cascadeBlend != sh.cascadeBlend || old.cacheEnabled != sh.cacheEnabled ||
-        old.cachePadding != sh.cachePadding)
+        old.cachePadding != sh.cachePadding ||
+        // Baked bias changes the contents of every cached cascade. Receiver-only
+        // changes do not require new shadow maps.
+        ((old.biasMode == 2 || sh.biasMode == 2) &&
+         (old.biasMode != sh.biasMode || old.filterMode != sh.filterMode ||
+          old.casterBiasPreset != sh.casterBiasPreset)))
         InvalidateShadowCache();
 }
 

@@ -34,6 +34,23 @@
             drawOne(*item.second, 0);
     }
 
+    // Editor-only inverted hull, after AO and before tonemapping.
+    if (!editorSelection_.empty() && !indirectDebug &&
+        !(solidAngle_.enabled && solidAngle_.debugMode != 0))
+    {
+        GpuEvent event(cmd_.Get(), "Editor / Selection outline", kGraphicsEvent);
+        cmd_->SetGraphicsRootSignature(rootSig_.Get());
+        bindCommon();
+        cmd_->SetGraphicsRootDescriptorTable(5, shadowGpu);
+        cmd_->SetPipelineState(psoOutline_.Get());
+        const float extrusion = 4.0f * tanHalfFov / float(height_);
+        UINT extrusionBits;
+        std::memcpy(&extrusionBits, &extrusion, sizeof(extrusionBits));
+        for (size_t index : editorSelection_)
+            if (index < draws_.size() && !draws_[index].transparent)
+                drawOne(draws_[index], extrusionBits);
+    }
+
     // Resolve scene-linear HDR after transparent blending. The sRGB RTV encodes once.
     {
         GpuEvent event(cmd_.Get(), "ACES / Tonemap", kPostEvent);

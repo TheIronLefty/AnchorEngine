@@ -29,7 +29,8 @@ using Microsoft::WRL::ComPtr;
 
 inline void CheckHR(HRESULT hr, const char* expr)
 {
-    if (FAILED(hr)) {
+    if (FAILED(hr))
+    {
         char buf[512];
         sprintf_s(buf, "%s failed (HRESULT 0x%08X)", expr, (unsigned)hr);
         throw std::runtime_error(buf);
@@ -77,7 +78,8 @@ inline D3D12_RESOURCE_DESC Tex2DDesc(DXGI_FORMAT fmt, UINT64 w, UINT h, UINT16 m
     return d;
 }
 
-inline D3D12_RESOURCE_BARRIER Transition(ID3D12Resource* r, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
+inline D3D12_RESOURCE_BARRIER Transition(ID3D12Resource* r, D3D12_RESOURCE_STATES before,
+                                         D3D12_RESOURCE_STATES after)
 {
     D3D12_RESOURCE_BARRIER b = {};
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;

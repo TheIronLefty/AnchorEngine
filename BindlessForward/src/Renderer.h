@@ -10,7 +10,7 @@ struct DirectionalLightSettings
     float azimuthDegrees = 127.9f;
     float elevationDegrees = 60.3f;
     float intensity = 2.0f;
-    DirectX::XMFLOAT3 color = { 1.0f, 0.96f, 0.88f };
+    DirectX::XMFLOAT3 color = {1.0f, 0.96f, 0.88f};
     bool atmosphereEnabled = true;
     float skyIntensity = 1.0f;
     float skyDiffuse = 1.0f;
@@ -35,7 +35,7 @@ struct ShadowSettings
     float strength = 1.0f;
     bool cacheEnabled = true;
     float cachePadding = 0.15f; // extra half-width for camera motion, not extra texture memory
-    int cacheMaxAge = 0; // 0 = reuse indefinitely while coverage remains valid
+    int cacheMaxAge = 0;        // 0 = reuse indefinitely while coverage remains valid
 };
 
 struct SolidAngleSettings
@@ -54,7 +54,7 @@ struct SolidAngleSettings
     bool asyncCompute = false;
     bool depthPrepass = true;
     int indirectAOMode = 4; // 0 legacy; 1 diffuse; 2 Frostbite; 3 bent; 4 both; 5/6 diagnostics
-    int debugMode = 0; // 0 off, 1 filtered, 2 raw, 3 depth, 4 normals
+    int debugMode = 0;      // 0 off, 1 filtered, 2 raw, 3 depth, 4 normals
 };
 
 // Minimal D3D12 forward renderer.
@@ -66,23 +66,38 @@ struct SolidAngleSettings
 // Materials are a structured buffer bound as a root SRV. Each draw = 20 root constants.
 class Renderer
 {
-public:
+  public:
     Renderer() = default;
     ~Renderer();
     Renderer(const Renderer&) = delete;
     Renderer& operator=(const Renderer&) = delete;
 
     void Init(HWND hwnd, UINT width, UINT height);
-    void LoadModel(const ModelData& model); // replaces whatever scene was loaded before; callable at any time between frames
-    void InitImGui(HWND hwnd);              // call after Init
-    void BeginUI();                         // starts an ImGui frame; build UI after this, then call Render()
+    void LoadModel(
+        const ModelData&
+            model); // replaces whatever scene was loaded before; callable at any time between frames
+    void InitImGui(HWND hwnd); // call after Init
+    void BeginUI();            // starts an ImGui frame; build UI after this, then call Render()
     void Resize(UINT width, UINT height);
     void SetDirectionalLight(const DirectionalLightSettings& settings);
     void SetShadows(const ShadowSettings& settings);
-    void SetACES(bool enabled, float exposureEV) { acesEnabled_ = enabled; exposureEV_ = exposureEV; }
-    void SetSolidAngle(const SolidAngleSettings& settings) { solidAngle_ = settings; }
-    bool SupportsBentAO() const { return aoBentSupported_; }
-    bool SupportsComputeDenoiser() const { return aoComputeSupported_; }
+    void SetACES(bool enabled, float exposureEV)
+    {
+        acesEnabled_ = enabled;
+        exposureEV_ = exposureEV;
+    }
+    void SetSolidAngle(const SolidAngleSettings& settings)
+    {
+        solidAngle_ = settings;
+    }
+    bool SupportsBentAO() const
+    {
+        return aoBentSupported_;
+    }
+    bool SupportsComputeDenoiser() const
+    {
+        return aoComputeSupported_;
+    }
     bool SupportsFullComputeAO() const
     {
         return aoFullComputeSupported_;
@@ -91,30 +106,54 @@ public:
     {
         return aoQueue_.Get() != nullptr;
     }
-    bool UsesPackedHDR() const { return hdrFormat_ == DXGI_FORMAT_R11G11B10_FLOAT; }
+    bool UsesPackedHDR() const
+    {
+        return hdrFormat_ == DXGI_FORMAT_R11G11B10_FLOAT;
+    }
     // Call after any future caster transform, geometry, alpha-mask or material edit.
     void InvalidateShadowCache();
-    UINT GetShadowUpdates() const { return shadowUpdates_; }
-    UINT GetShadowReuses() const { return shadowReuses_; }
-    UINT64 GetShadowTriangles() const { return shadowTriangles_; }
+    UINT GetShadowUpdates() const
+    {
+        return shadowUpdates_;
+    }
+    UINT GetShadowReuses() const
+    {
+        return shadowReuses_;
+    }
+    UINT64 GetShadowTriangles() const
+    {
+        return shadowTriangles_;
+    }
     // Editor transforms only update CPU draw metadata; geometry stays resident.
-    size_t EditorDrawCount() const { return draws_.size(); }
+    size_t EditorDrawCount() const
+    {
+        return draws_.size();
+    }
     DirectX::XMFLOAT4X4 EditorWorld(size_t index) const;
     DirectX::XMFLOAT3 EditorCenter(size_t index) const;
     void EditorSetWorld(size_t index, const DirectX::XMFLOAT4X4& world);
     void Render(DirectX::FXMMATRIX view, const DirectX::XMFLOAT3& camPos);
 
-    void SetVSync(bool on) { vsync_ = on; }
-    bool GetVSync() const { return vsync_; }
-    bool TearingSupported() const { return tearing_; } // if false, vsync-off just runs uncapped via the compositor
+    void SetVSync(bool on)
+    {
+        vsync_ = on;
+    }
+    bool GetVSync() const
+    {
+        return vsync_;
+    }
+    bool TearingSupported() const
+    {
+        return tearing_;
+    } // if false, vsync-off just runs uncapped via the compositor
 
-    static constexpr UINT kFrames      = 3;   // swap-chain buffers == frames in flight
+    static constexpr UINT kFrames = 3;        // swap-chain buffers == frames in flight
     static constexpr UINT kMaxTextures = 256; // keep in sync with Forward.hlsl
     // Descriptor slots now represent geometry pages, not individual glTF primitives.
     // At 256 MiB/page this supports up to 64 GiB of packed vertex data with 256 slots.
-    static constexpr UINT kMaxBuffers  = 256;
-    static constexpr UINT kImGuiSlot   = kMaxTextures + kMaxBuffers;
-    static constexpr UINT kShadowSlot  = kImGuiSlot + 1;
+    static constexpr UINT kMaxBuffers = 256;
+    static constexpr UINT kImGuiSlot = kMaxTextures + kMaxBuffers;
+    static constexpr UINT kShadowSlot = kImGuiSlot + 1;
     static constexpr UINT kHdrSlot = kShadowSlot + 1;
     static constexpr UINT kDepthSlot = kHdrSlot + 1;
     static constexpr UINT kAOLinearSlot = kDepthSlot + 1;
@@ -130,7 +169,7 @@ public:
     static constexpr UINT kAOBentFilteredUavSlot = kAOBentRawUavSlot + 1;
     static constexpr UINT kMaxCascades = 4;
 
-private:
+  private:
     struct Frame
     {
         ComPtr<ID3D12CommandAllocator> aoAlloc;
@@ -139,21 +178,20 @@ private:
         ComPtr<ID3D12GraphicsCommandList> aoSkyCmd;
         ComPtr<ID3D12GraphicsCommandList> aoPostCmd;
         ComPtr<ID3D12CommandAllocator> alloc;
-        ComPtr<ID3D12Resource>         cb;
-        uint8_t*                       cbPtr = nullptr;
-        UINT64                         fence = 0;
-
+        ComPtr<ID3D12Resource> cb;
+        uint8_t* cbPtr = nullptr;
+        UINT64 fence = 0;
     };
     struct Draw
     {
-        UINT                      vb, vertexByteOffset, indexCount, material; // shared geometry page + byte offset
-        D3D12_INDEX_BUFFER_VIEW   ibv;                                          // per-mesh IB for the post-transform cache
-        DirectX::XMFLOAT4X4       world;
-        DirectX::XMFLOAT3         sortCenter; // world-space mesh bounds center for BLEND sorting
-        DirectX::XMFLOAT3         localCenter, localExtent;
-        DirectX::XMFLOAT3         boundsExtent; // world AABB half extent
-        bool                      transparent = false;
-        bool                      masked = false;
+        UINT vb, vertexByteOffset, indexCount, material; // shared geometry page + byte offset
+        D3D12_INDEX_BUFFER_VIEW ibv;                     // per-mesh IB for the post-transform cache
+        DirectX::XMFLOAT4X4 world;
+        DirectX::XMFLOAT3 sortCenter; // world-space mesh bounds center for BLEND sorting
+        DirectX::XMFLOAT3 localCenter, localExtent;
+        DirectX::XMFLOAT3 boundsExtent; // world AABB half extent
+        bool transparent = false;
+        bool masked = false;
     };
     using Uploads = std::vector<ComPtr<ID3D12Resource>>;
 
@@ -165,16 +203,18 @@ private:
     void WaitIdle();
 
     ComPtr<ID3D12Resource> CreateUploadBuffer(UINT64 size);
-    ComPtr<ID3D12Resource> CreateDefaultBuffer(const void* data, UINT64 bytes, Uploads& uploads,
-        D3D12_RESOURCE_STATES finalState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-    UINT                   CreateTexture(const TextureData& tex, Uploads& uploads); // returns heap slot
+    ComPtr<ID3D12Resource> CreateDefaultBuffer(
+        const void* data, UINT64 bytes, Uploads& uploads,
+        D3D12_RESOURCE_STATES finalState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
+                                           D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    UINT CreateTexture(const TextureData& tex, Uploads& uploads); // returns heap slot
     D3D12_CPU_DESCRIPTOR_HANDLE SrvCpu(UINT heapSlot) const;
 
     UINT width_ = 0, height_ = 0;
-    bool vsync_   = true;
+    bool vsync_ = true;
     bool tearing_ = false;
     bool imguiReady_ = false;
-    bool uiBegun_    = false;
+    bool uiBegun_ = false;
     DirectionalLightSettings directionalLight_{};
     ShadowSettings shadowSettings_{};
     UINT shadowResolution_ = 0, shadowCascadeCount_ = 0;
@@ -192,20 +232,20 @@ private:
     UINT64 shadowTriangles_ = 0;
     UINT dsvInc_ = 0;
 
-    ComPtr<IDXGIFactory6>              factory_;
-    ComPtr<ID3D12Device>               dev_;
-    ComPtr<ID3D12CommandQueue>         queue_;
+    ComPtr<IDXGIFactory6> factory_;
+    ComPtr<ID3D12Device> dev_;
+    ComPtr<ID3D12CommandQueue> queue_;
     ComPtr<ID3D12CommandQueue> aoQueue_;
     ComPtr<ID3D12Fence> aoFence_;
     ComPtr<ID3D12PipelineState> psoDepthPrepass_;
     ComPtr<ID3D12PipelineState> psoDepthMaskPrepass_;
     ComPtr<ID3D12PipelineState> psoOpaqueEqual_;
     UINT64 aoFenceValue_ = 0;
-    ComPtr<IDXGISwapChain3>            swap_;
-    ComPtr<ID3D12DescriptorHeap>       rtvHeap_, dsvHeap_, srvHeap_;
-    UINT                               rtvInc_ = 0, srvInc_ = 0;
-    ComPtr<ID3D12Resource>             backBuffers_[kFrames];
-    ComPtr<ID3D12Resource>             depth_, shadowMap_, hdrScene_;
+    ComPtr<IDXGISwapChain3> swap_;
+    ComPtr<ID3D12DescriptorHeap> rtvHeap_, dsvHeap_, srvHeap_;
+    UINT rtvInc_ = 0, srvInc_ = 0;
+    ComPtr<ID3D12Resource> backBuffers_[kFrames];
+    ComPtr<ID3D12Resource> depth_, shadowMap_, hdrScene_;
     DXGI_FORMAT hdrFormat_ = DXGI_FORMAT_R11G11B10_FLOAT;
     ComPtr<ID3D12RootSignature> tonemapRoot_;
     ComPtr<ID3D12PipelineState> tonemapPSO_;
@@ -224,23 +264,24 @@ private:
     ComPtr<ID3D12PipelineState> aoDepthComputePSO_;
     ComPtr<ID3D12PipelineState> aoAngleComputePSO_;
     ComPtr<ID3D12PipelineState> aoCompositeComputePSO_;
-    ComPtr<ID3D12PipelineState> aoDepthPSO_, aoPSO_, aoFilterPSO_, aoVerticalPSO_, aoCompositePSO_, aoDebugPSO_;
+    ComPtr<ID3D12PipelineState> aoDepthPSO_, aoPSO_, aoFilterPSO_, aoVerticalPSO_, aoCompositePSO_,
+        aoDebugPSO_;
     bool acesEnabled_ = true;
     float exposureEV_ = 0.0f;
-    Frame                              frames_[kFrames];
-    ComPtr<ID3D12GraphicsCommandList>  cmd_;
-    ComPtr<ID3D12Fence>                fence_;
-    UINT64                             fenceValue_ = 0;
-    HANDLE                             fenceEvent_ = nullptr;
-    ComPtr<ID3D12RootSignature>        rootSig_, shadowRootSig_;
-    ComPtr<ID3D12PipelineState>        psoShadow_, psoShadowMask_;
-    ComPtr<ID3D12PipelineState>        psoSky_;
-    ComPtr<ID3D12PipelineState>        pso_;      // opaque + mask
-    ComPtr<ID3D12PipelineState>        psoBlend_; // alpha blended, depth test on / depth writes off
+    Frame frames_[kFrames];
+    ComPtr<ID3D12GraphicsCommandList> cmd_;
+    ComPtr<ID3D12Fence> fence_;
+    UINT64 fenceValue_ = 0;
+    HANDLE fenceEvent_ = nullptr;
+    ComPtr<ID3D12RootSignature> rootSig_, shadowRootSig_;
+    ComPtr<ID3D12PipelineState> psoShadow_, psoShadowMask_;
+    ComPtr<ID3D12PipelineState> psoSky_;
+    ComPtr<ID3D12PipelineState> pso_;      // opaque + mask
+    ComPtr<ID3D12PipelineState> psoBlend_; // alpha blended, depth test on / depth writes off
 
     // Scene
     std::vector<ComPtr<ID3D12Resource>> resources_; // keeps GPU resources alive
-    ComPtr<ID3D12Resource>              materialBuf_;
-    std::vector<Draw>                   draws_;
-    UINT                                texCount_ = 0, bufCount_ = 0;
+    ComPtr<ID3D12Resource> materialBuf_;
+    std::vector<Draw> draws_;
+    UINT texCount_ = 0, bufCount_ = 0;
 };

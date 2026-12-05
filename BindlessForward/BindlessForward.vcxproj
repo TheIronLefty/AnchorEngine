@@ -77,6 +77,10 @@
   <ItemGroup>
     <ClCompile Include="src\main.cpp" />
     <ClCompile Include="src\Renderer.cpp" />
+    <ClCompile Include="src\Renderer\RendererResources.cpp" />
+    <ClCompile Include="src\Renderer\RendererPipeline.cpp" />
+    <ClCompile Include="src\Renderer\RendererGeometry.cpp" />
+    <ClCompile Include="src\Renderer\RendererFrame.cpp" />
     <ClCompile Include="src\GltfLoader.cpp" />
     <ClCompile Include="third_party\imgui\imgui.cpp" />
     <ClCompile Include="third_party\imgui\imgui_draw.cpp" />
@@ -91,6 +95,25 @@
     <ClInclude Include="src\Common.h" />
     <ClInclude Include="src\Model.h" />
     <ClInclude Include="src\Renderer.h" />
+    <ClInclude Include="src\Renderer\RendererInternal.h" />
+    <ClInclude Include="src\Renderer\Passes\FrameConstants.inl" />
+    <ClInclude Include="src\Renderer\Passes\ShadowSetup.inl" />
+    <ClInclude Include="src\Renderer\Passes\FrameSetup.inl" />
+    <ClInclude Include="src\Renderer\Passes\DepthPrepass.inl" />
+    <ClInclude Include="src\Renderer\Passes\ShadowDraw.inl" />
+    <ClInclude Include="src\Renderer\Passes\Opaque.inl" />
+    <ClInclude Include="src\Renderer\Passes\AmbientOcclusion.inl" />
+    <ClInclude Include="src\Renderer\Passes\Postprocess.inl" />
+    <ClInclude Include="src\Editor\Camera.inl" />
+    <ClInclude Include="src\Editor\SceneState.inl" />
+    <ClInclude Include="src\Editor\History.inl" />
+    <ClInclude Include="src\Editor\FrameStats.inl" />
+    <ClInclude Include="src\Editor\SceneLoading.inl" />
+    <ClInclude Include="src\Editor\GizmoState.inl" />
+    <ClInclude Include="src\Editor\TransformInspector.inl" />
+    <ClInclude Include="src\Editor\Outliner.inl" />
+    <ClInclude Include="src\Editor\Gizmo.inl" />
+    <ClInclude Include="src\Editor\RendererSettings.inl" />
     <ClInclude Include="third_party\gltf\cgltf.h" />
     <ClInclude Include="third_party\gltf\stb_image.h" />
     <ClInclude Include="third_party\imgui\imgui.h" />
@@ -101,6 +124,20 @@
   <ItemGroup>
     <!-- Compiled at runtime (SM 5.1 via D3DCompileFromFile); listed as None so MSBuild doesn't run FXC on it. -->
     <None Include="shaders\Forward.hlsl" />
+    <None Include="shaders\Common\Bindings.hlsli" />
+    <None Include="shaders\Common\Geometry.hlsli" />
+    <None Include="shaders\Depth\DepthAndShadow.hlsli" />
+    <None Include="shaders\Lighting\Shadows.hlsli" />
+    <None Include="shaders\Atmosphere\Sky.hlsli" />
+    <None Include="shaders\Lighting\BRDF.hlsli" />
+    <None Include="shaders\Lighting\ForwardLighting.hlsli" />
+    <None Include="shaders\Postprocess\Tonemap.hlsli" />
+    <None Include="shaders\AO\DepthAndGeometry.hlsli" />
+    <None Include="shaders\AO\SolidAngle.hlsli" />
+    <None Include="shaders\AO\BentNormals.hlsli" />
+    <None Include="shaders\AO\Denoiser.hlsli" />
+    <None Include="shaders\AO\Upsampler.hlsli" />
+    <None Include="shaders\AO\ComputePasses.hlsli" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

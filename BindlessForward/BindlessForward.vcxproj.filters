@@ -1,0 +1,233 @@
+<?xml version='1.0' encoding='utf-8'?>
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003" ToolsVersion="4.0">
+  <ItemGroup>
+    <Filter Include="shaders">
+      <UniqueIdentifier>{04A20263-272A-5C2F-99CF-4F27D3A4E942}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="shaders\AO">
+      <UniqueIdentifier>{0691300A-3DA8-5DD3-BBB2-5059E0CE124E}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="shaders\Atmosphere">
+      <UniqueIdentifier>{AD4635FE-82BD-5FB7-BEAB-FB978574ADE8}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="shaders\Common">
+      <UniqueIdentifier>{0CE7A66B-BF4A-51AF-A13F-E63389506C0E}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="shaders\Depth">
+      <UniqueIdentifier>{0176CF01-6555-58CE-8FA7-148A532B2B1F}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="shaders\Lighting">
+      <UniqueIdentifier>{DFCEB2D3-CC6C-5453-A7D3-3B215880E9A0}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="shaders\Postprocess">
+      <UniqueIdentifier>{4AEA3BCF-73DF-565A-A6FA-8BE99A9378B4}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="src">
+      <UniqueIdentifier>{F9913442-77E7-5C83-A10D-ADD2CD71AF96}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="src\Editor">
+      <UniqueIdentifier>{4469CD75-796F-5FEA-95BE-18B97003D88F}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="src\Renderer">
+      <UniqueIdentifier>{1D851921-FAA3-5EDB-ADED-3E466AF4D777}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="src\Renderer\Passes">
+      <UniqueIdentifier>{E1CF3C88-B878-5C5F-8F2A-D3998770410F}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="third_party">
+      <UniqueIdentifier>{60C060A3-8D27-5EB4-BE48-23EE80594AFA}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="third_party\gltf">
+      <UniqueIdentifier>{7C3BB7BB-4617-5510-8665-4C8662EA20CC}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="third_party\imgui">
+      <UniqueIdentifier>{86723845-AE69-5623-ACD3-16AC380C3B99}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="third_party\meshoptimizer">
+      <UniqueIdentifier>{3E09DA20-0DB0-5F1F-98C5-E5A784BF6759}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="third_party\meshoptimizer\src">
+      <UniqueIdentifier>{DF2F9696-BEA2-58B6-A0FF-FA5D6BE9164D}</UniqueIdentifier>
+    </Filter>
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="src\main.cpp">
+      <Filter>src</Filter>
+    </ClCompile>
+    <ClCompile Include="src\Renderer.cpp">
+      <Filter>src</Filter>
+    </ClCompile>
+    <ClCompile Include="src\Renderer\RendererResources.cpp">
+      <Filter>src\Renderer</Filter>
+    </ClCompile>
+    <ClCompile Include="src\Renderer\RendererPipeline.cpp">
+      <Filter>src\Renderer</Filter>
+    </ClCompile>
+    <ClCompile Include="src\Renderer\RendererGeometry.cpp">
+      <Filter>src\Renderer</Filter>
+    </ClCompile>
+    <ClCompile Include="src\Renderer\RendererFrame.cpp">
+      <Filter>src\Renderer</Filter>
+    </ClCompile>
+    <ClCompile Include="src\GltfLoader.cpp">
+      <Filter>src</Filter>
+    </ClCompile>
+    <ClCompile Include="third_party\imgui\imgui.cpp">
+      <Filter>third_party\imgui</Filter>
+    </ClCompile>
+    <ClCompile Include="third_party\imgui\imgui_draw.cpp">
+      <Filter>third_party\imgui</Filter>
+    </ClCompile>
+    <ClCompile Include="third_party\imgui\imgui_tables.cpp">
+      <Filter>third_party\imgui</Filter>
+    </ClCompile>
+    <ClCompile Include="third_party\imgui\imgui_widgets.cpp">
+      <Filter>third_party\imgui</Filter>
+    </ClCompile>
+    <ClCompile Include="third_party\imgui\imgui_impl_dx12.cpp">
+      <Filter>third_party\imgui</Filter>
+    </ClCompile>
+    <ClCompile Include="third_party\imgui\imgui_impl_win32.cpp">
+      <Filter>third_party\imgui</Filter>
+    </ClCompile>
+    <ClCompile Include="third_party\meshoptimizer\src\vcacheoptimizer.cpp">
+      <Filter>third_party\meshoptimizer\src</Filter>
+    </ClCompile>
+    <ClCompile Include="third_party\meshoptimizer\src\vfetchoptimizer.cpp">
+      <Filter>third_party\meshoptimizer\src</Filter>
+    </ClCompile>
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="src\Common.h">
+      <Filter>src</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Model.h">
+      <Filter>src</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Renderer.h">
+      <Filter>src</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Renderer\RendererInternal.h">
+      <Filter>src\Renderer</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Renderer\Passes\FrameConstants.inl">
+      <Filter>src\Renderer\Passes</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Renderer\Passes\ShadowSetup.inl">
+      <Filter>src\Renderer\Passes</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Renderer\Passes\FrameSetup.inl">
+      <Filter>src\Renderer\Passes</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Renderer\Passes\DepthPrepass.inl">
+      <Filter>src\Renderer\Passes</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Renderer\Passes\ShadowDraw.inl">
+      <Filter>src\Renderer\Passes</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Renderer\Passes\Opaque.inl">
+      <Filter>src\Renderer\Passes</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Renderer\Passes\AmbientOcclusion.inl">
+      <Filter>src\Renderer\Passes</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Renderer\Passes\Postprocess.inl">
+      <Filter>src\Renderer\Passes</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Editor\Camera.inl">
+      <Filter>src\Editor</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Editor\SceneState.inl">
+      <Filter>src\Editor</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Editor\History.inl">
+      <Filter>src\Editor</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Editor\FrameStats.inl">
+      <Filter>src\Editor</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Editor\SceneLoading.inl">
+      <Filter>src\Editor</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Editor\GizmoState.inl">
+      <Filter>src\Editor</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Editor\TransformInspector.inl">
+      <Filter>src\Editor</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Editor\Outliner.inl">
+      <Filter>src\Editor</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Editor\Gizmo.inl">
+      <Filter>src\Editor</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Editor\RendererSettings.inl">
+      <Filter>src\Editor</Filter>
+    </ClInclude>
+    <ClInclude Include="third_party\gltf\cgltf.h">
+      <Filter>third_party\gltf</Filter>
+    </ClInclude>
+    <ClInclude Include="third_party\gltf\stb_image.h">
+      <Filter>third_party\gltf</Filter>
+    </ClInclude>
+    <ClInclude Include="third_party\imgui\imgui.h">
+      <Filter>third_party\imgui</Filter>
+    </ClInclude>
+    <ClInclude Include="third_party\imgui\imgui_impl_dx12.h">
+      <Filter>third_party\imgui</Filter>
+    </ClInclude>
+    <ClInclude Include="third_party\imgui\imgui_impl_win32.h">
+      <Filter>third_party\imgui</Filter>
+    </ClInclude>
+    <ClInclude Include="third_party\meshoptimizer\src\meshoptimizer.h">
+      <Filter>third_party\meshoptimizer\src</Filter>
+    </ClInclude>
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="shaders\Forward.hlsl">
+      <Filter>shaders</Filter>
+    </None>
+    <None Include="shaders\Common\Bindings.hlsli">
+      <Filter>shaders\Common</Filter>
+    </None>
+    <None Include="shaders\Common\Geometry.hlsli">
+      <Filter>shaders\Common</Filter>
+    </None>
+    <None Include="shaders\Depth\DepthAndShadow.hlsli">
+      <Filter>shaders\Depth</Filter>
+    </None>
+    <None Include="shaders\Lighting\Shadows.hlsli">
+      <Filter>shaders\Lighting</Filter>
+    </None>
+    <None Include="shaders\Atmosphere\Sky.hlsli">
+      <Filter>shaders\Atmosphere</Filter>
+    </None>
+    <None Include="shaders\Lighting\BRDF.hlsli">
+      <Filter>shaders\Lighting</Filter>
+    </None>
+    <None Include="shaders\Lighting\ForwardLighting.hlsli">
+      <Filter>shaders\Lighting</Filter>
+    </None>
+    <None Include="shaders\Postprocess\Tonemap.hlsli">
+      <Filter>shaders\Postprocess</Filter>
+    </None>
+    <None Include="shaders\AO\DepthAndGeometry.hlsli">
+      <Filter>shaders\AO</Filter>
+    </None>
+    <None Include="shaders\AO\SolidAngle.hlsli">
+      <Filter>shaders\AO</Filter>
+    </None>
+    <None Include="shaders\AO\BentNormals.hlsli">
+      <Filter>shaders\AO</Filter>
+    </None>
+    <None Include="shaders\AO\Denoiser.hlsli">
+      <Filter>shaders\AO</Filter>
+    </None>
+    <None Include="shaders\AO\Upsampler.hlsli">
+      <Filter>shaders\AO</Filter>
+    </None>
+    <None Include="shaders\AO\ComputePasses.hlsli">
+      <Filter>shaders\AO</Filter>
+    </None>
+  </ItemGroup>
+</Project>

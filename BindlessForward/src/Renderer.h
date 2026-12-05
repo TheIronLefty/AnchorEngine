@@ -27,7 +27,7 @@ struct ShadowSettings
     int cascadeCount = 3;
     int filterMode = 2; // 0 = point, 1 = hardware 2x2, 2 = hardware 6x6 tent
     float distance = 80.0f;
-    float splitLambda = 0.65f;
+    float splitLambda = 0.85f;
     float cascadeBlend = 0.10f;
     float distanceFade = 0.10f;
     float depthBias = 1.0f;
@@ -52,7 +52,8 @@ struct SolidAngleSettings
     bool fastUpsampler = true;
     bool fullCompute = true;
     bool asyncCompute = false;
-    bool depthPrepass = false;
+    bool depthPrepass = true;
+    int indirectAOMode = 4; // 0 legacy; 1 diffuse; 2 Frostbite; 3 bent; 4 both; 5/6 diagnostics
     int debugMode = 0; // 0 off, 1 filtered, 2 raw, 3 depth, 4 normals
 };
 
@@ -80,6 +81,7 @@ public:
     void SetShadows(const ShadowSettings& settings);
     void SetACES(bool enabled, float exposureEV) { acesEnabled_ = enabled; exposureEV_ = exposureEV; }
     void SetSolidAngle(const SolidAngleSettings& settings) { solidAngle_ = settings; }
+    bool SupportsBentAO() const { return aoBentSupported_; }
     bool SupportsComputeDenoiser() const { return aoComputeSupported_; }
     bool SupportsFullComputeAO() const
     {
@@ -122,6 +124,10 @@ public:
     static constexpr UINT kAOFilteredUavSlot = kAORawUavSlot + 1;
     static constexpr UINT kAOLinearUavSlot = kAOFilteredUavSlot + 1;
     static constexpr UINT kAOHdrUavSlot = kAOLinearUavSlot + 1;
+    static constexpr UINT kAOBentRawSlot = kAOHdrUavSlot + 1;
+    static constexpr UINT kAOBentFilteredSlot = kAOBentRawSlot + 1;
+    static constexpr UINT kAOBentRawUavSlot = kAOBentFilteredSlot + 1;
+    static constexpr UINT kAOBentFilteredUavSlot = kAOBentRawUavSlot + 1;
     static constexpr UINT kMaxCascades = 4;
 
 private:
@@ -209,6 +215,11 @@ private:
     ComPtr<ID3D12PipelineState> aoComputePSO_;
     bool aoComputeSupported_ = false;
     bool aoFullComputeSupported_ = false;
+    bool aoBentSupported_ = false;
+    ComPtr<ID3D12Resource> aoBentRaw_, aoBentFiltered_;
+    ComPtr<ID3D12RootSignature> indirectRootSig_;
+    ComPtr<ID3D12PipelineState> aoBentAnglePSO_, aoBentFilterPSO_;
+    ComPtr<ID3D12PipelineState> psoIndirectScalar_, psoIndirectBent_;
 
     ComPtr<ID3D12PipelineState> aoDepthComputePSO_;
     ComPtr<ID3D12PipelineState> aoAngleComputePSO_;

@@ -702,14 +702,28 @@ void DrawUI()
             ImGui::Checkbox("Full compute AO", &g_solidAngle.fullCompute);
             ImGui::Checkbox("Async compute AO (experimental)", &g_solidAngle.asyncCompute);
             ImGui::Checkbox("Depth prepass + async shadow/opaque overlap", &g_solidAngle.depthPrepass);
-            const bool prepassActive =
+            ImGui::Combo("AO lighting", &g_solidAngle.indirectAOMode,
+                "Legacy HDR multiply\0Indirect diffuse (scalar)\0Diffuse + Frostbite specular\0Bent diffuse\0Bent diffuse + Frostbite\0Bent normals (debug)\0Specular visibility (debug)\0");
+            const bool wantsBent = g_solidAngle.indirectAOMode >= 3 && g_solidAngle.indirectAOMode <= 5;
+            const bool indirectActive = g_solidAngle.indirectAOMode != 0 &&
+                g_solidAngle.depthPrepass && g_solidAngle.enabled && g_solidAngle.fullCompute &&
+                g_solidAngle.computeDenoiser && g_renderer.SupportsFullComputeAO() &&
+                g_solidAngle.debugMode == 0 && (!wantsBent || g_renderer.SupportsBentAO());
+            if (g_solidAngle.indirectAOMode != 0) {
+                ImGui::TextColored(indirectActive ? ImVec4(0.3f,1.0f,0.3f,1.0f) : ImVec4(1.0f,0.4f,0.3f,1.0f),
+                    "Indirect AO: %s", indirectActive ? "ACTIVE" : "INACTIVE (legacy fallback)");
+                ImGui::TextDisabled("Requires depth prepass + full compute; legacy diagnostics Off");
+                if (wantsBent && !g_renderer.SupportsBentAO()) ImGui::TextDisabled("RGBA8 bent UAV unavailable");
+                if (indirectActive) ImGui::TextDisabled("HDR multiply bypassed; async optional");
+            }
+            const bool prepassActive = indirectActive || (
                 g_solidAngle.depthPrepass &&
                 g_solidAngle.enabled &&
                 g_solidAngle.fullCompute &&
                 g_solidAngle.computeDenoiser &&
                 g_solidAngle.asyncCompute &&
                 g_renderer.SupportsFullComputeAO() &&
-                g_renderer.SupportsAsyncAO();
+                g_renderer.SupportsAsyncAO());
 
             ImGui::TextColored(
                 prepassActive

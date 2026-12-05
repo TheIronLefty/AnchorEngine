@@ -329,6 +329,14 @@ float3 ApplyNormalMap(float3 N, float3 worldPos, float2 uv, float3 sampleNormal)
     return normalize(T * sampleNormal.x + B * sampleNormal.y + N * sampleNormal.z);
 }
 
+// Compile-time variants prevent unused AO bindings even in FXC debug builds.
+#ifndef ANCHOR_INDIRECT_AO
+#define ANCHOR_INDIRECT_AO 0
+#endif
+#if ANCHOR_INDIRECT_AO != 0
+float4 SA_ReadIndirect(int2 p);
+int SA_IndirectMode();
+#endif
 float4 PSMain(VSOut i) : SV_Target
 {
     const float PI = 3.14159265359f;
@@ -370,7 +378,37 @@ float4 PSMain(VSOut i) : SV_Target
 
     float aoSample = gTextures[m.occlusionTexture].Sample(gSampler, i.uv).r;
     float ao = lerp(1.0f, aoSample, saturate(m.occlusionStrength));
+    #if ANCHOR_INDIRECT_AO != 0
+    float screenAO = 1.0f, screenSpecAO = 1.0f;
+    float3 bentN = N;
+    {
+        float4 visibility = SA_ReadIndirect(int2(i.pos.xy));
+        screenAO = saturate(visibility.x);
+        int mode = SA_IndirectMode();
+        #if ANCHOR_INDIRECT_AO == 2
+        {
+            // View-space missing-arc moment -> world-space correction. Project
+            // onto the shading normal's tangent plane to preserve normal maps.
+            float3 delta = visibility.y * normalize(gSkyRight.xyz) +
+                           visibility.z * normalize(gSkyUp.xyz) +
+                           visibility.w * normalize(gSkyForward.xyz);
+            delta -= N * dot(N, delta);
+            bentN = normalize(N + 2.0f * delta);
+        }
+        #endif
+        if (mode == 2 || mode == 4 || mode == 6)
+        {
+            // Lagarde / Frostbite scalar approximation; perceptual roughness.
+            screenSpecAO = saturate(pow(max(NdotV + screenAO, 1e-4f),
+                               exp2(-16.0f * roughness - 1.0f)) - 1.0f + screenAO);
+        }
+        if (mode == 5) return float4(bentN * 0.5f + 0.5f, 1.0f);
+        if (mode == 6) return float4(screenSpecAO, screenSpecAO, screenSpecAO, 1.0f);
+    }
+    float hemi = 0.5f + 0.5f * bentN.y;
+    #else
     float hemi = 0.5f + 0.5f * N.y;
+    #endif
     float3 ambientDiffuse = albedo * (1.0f - metallic) * hemi * (gAmbient * ao);
     float3 ambientSpecular = F0 * 0.25f * (gAmbient * ao);
     [branch] if (gSkyParams.x > 0.5f)
@@ -387,6 +425,12 @@ float4 PSMain(VSOut i) : SV_Target
         ambientDiffuse = diffuseSky * ao;
         ambientSpecular = specSky * ao;
     }
+    #if ANCHOR_INDIRECT_AO != 0
+    // Screen-space occlusion affects indirect light only. Material AO remains
+    // independent; direct sunlight, its specular lobe and emissive are untouched.
+    ambientDiffuse *= screenAO;
+    ambientSpecular *= screenSpecAO;
+    #endif
     float3 emissive = m.emissiveFactor * gTextures[m.emissiveTexture].Sample(gSampler, i.uv).rgb;
 
     float3 directRadiance = gLightColor * gLightIntensity;
@@ -463,6 +507,7 @@ Texture2D<float> saDeviceDepth : register(t0, space5);
 Texture2D<float> saLinearAtlas : register(t1, space5);
 Texture2D<float> saVisibilityAtlas : register(t2, space5);
 Texture2D<float> saHorizontal : register(t3, space5);
+Texture2D<float4> saBentInput : register(t4, space5);
 cbuffer SolidAngleConstants : register(b3)
 {
     float2 saSize; float2 saTanHalf;
@@ -579,6 +624,77 @@ float SA_EvaluateAngle(int2 atlasPixel)
     visibility=lerp(1.0f,pow(visibility,saPower),saturate(saStrength));
     return lerp(1.0f,visibility,saturate(projected-1.0f));
 }
+// RGBA8: R = scalar visibility, GBA = signed directional moment correction.
+// Code 128 is exactly neutral; the affine encoding makes averaging valid.
+float3 SA_EncodeDelta(float3 delta) { return (128.0f+127.0f*clamp(delta,-1.0f,1.0f))/255.0f; }
+float3 SA_DecodeDelta(float3 encoded) { return (255.0f*encoded-128.0f)/127.0f; }
+float4 SA_BentNeutral() { return float4(1.0f,128.0f/255.0f,128.0f/255.0f,128.0f/255.0f); }
+float4 SA_EvaluateBentAngle(int2 atlasPixel)
+{
+    int2 halfPixel=SA_AOScreen(atlasPixel);
+    if(!SA_HalfInside(halfPixel)) return SA_BentNeutral();
+    int2 p=SA_Representative(halfPixel);
+    float z=SA_Z(p); if(z>=saFar || z>=saFade) return SA_BentNeutral();
+    float3 P=SA_Position(p,z), V=normalize(-P), N=SA_Normal(p,P,V);
+    float unitsPerPixel=2.0f*saTanHalf.y*z/saSize.y;
+    float R=max(saRadius,0.001f);
+    // Optional distance scaling preserves the projected footprint, anchored at 5 scene units.
+    if(saDistanceScale>0.5f) R*=z/5.0f;
+    float projected=min(R/max(unitsPerPixel,1e-8f),length(saSize));
+    if(projected<1.0f) return SA_BentNeutral();
+    float invR2=rcp(R*R), bias=min(R*0.01f,unitsPerPixel*0.5f);
+    int quality=int(saQuality);
+    int slices=quality==2?3:2;
+    int steps=quality==0?2:(quality==1?4:8);
+    float2 phase=SA_Phase(halfPixel);
+    float sum=0, norm=0;
+    float3 momentDelta=0;
+    [loop] for(int i=0;i<slices;++i)
+    {
+        float sn, cs;
+        sincos(SA_PI * (float(i) + phase.x) / float(slices), sn, cs);
+        float2 screenDir=float2(cs,-sn);
+        float3 T=float3(cs,sn,0); T-=V*dot(T,V); T*=rsqrt(max(dot(T,T),1e-8f));
+        float normalV=max(dot(N,V),0.0f), normalT=dot(N,T);
+        float w=sqrt(normalV*normalV+normalT*normalT);
+        if(w<1e-5f) continue;
+        // Unoccluded arc in this plane spans PI; each side starts at its tangent.
+        float tangent=clamp(normalT/w,-1.0f,1.0f);
+        float hp=-tangent, hm=tangent;
+        int2 last=int2(0,0);
+        [loop] for(int j=0;j<steps;++j)
+        {
+            float t=(float(j)+phase.y)/float(steps);
+            float distance=max(1.0f,projected*t*t);
+            int2 delta=int2(round(screenDir*distance));
+            if(all(delta==0) || all(delta==last)) continue;
+            last=delta;
+            hp=max(hp,SA_Horizon(p+delta,P,V,-tangent,invR2,bias));
+            hm=max(hm,SA_Horizon(p-delta,P,V, tangent,invR2,bias));
+        }
+        // Uniform angular visibility rather than cosine-weighted integration.
+        sum += w * (
+    acos(clamp(hp, -1.0f, 1.0f)) +
+    acos(clamp(hm, -1.0f, 1.0f))
+) / SA_PI;
+        // Integral of the unit direction over the visible arc [-acos(hm),acos(hp)].
+        // Subtract the unoccluded arc in the same slice: no phase-dependent tilt
+        // on a completely open plane, even with only two angular slices.
+        float openSin = sqrt(saturate(1.0f-tangent*tangent));
+        float sinP = sqrt(saturate(1.0f-hp*hp));
+        float sinM = sqrt(saturate(1.0f-hm*hm));
+        momentDelta += w * (V * (sinP+sinM-2.0f*openSin) +
+                           T * (hm-hp-2.0f*tangent));
+        norm+=w;
+    }
+    float visibility=norm>1e-5f?saturate(sum/norm):1;
+    visibility=lerp(visibility,1.0f,smoothstep(saFade*0.75f,saFade,z));
+    visibility=lerp(1.0f,pow(visibility,saPower),saturate(saStrength));
+    float footprintFade = saturate(projected-1.0f);
+    float fade = (1.0f-smoothstep(saFade*0.75f,saFade,z))*saturate(saStrength)*footprintFade;
+    float3 delta = momentDelta * (0.5f*fade/max(norm,1e-5f));
+    return float4(lerp(1.0f,visibility,footprintFade), SA_EncodeDelta(delta));
+}
 float4 PSSolidAngle(float4 pos:SV_Position):SV_Target
 {
     return SA_EvaluateAngle(int2(pos.xy));
@@ -670,6 +786,66 @@ void CSSolidFilter(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID,
     }
     saFilterOutput[p]=weight>1e-6f?sum/weight:1.0f;
 }
+// Optional directional compute resources; scalar AO keeps its original R8 path.
+RWTexture2D<unorm float4> saBentOutput : register(u4, space5);
+[numthreads(8,8,1)]
+void CSSolidBentAngle(uint3 id : SV_DispatchThreadID)
+{
+    int2 p=int2(id.xy);
+    if(any(p>=SA_AOTile()*4)) return;
+    saBentOutput[p]=SA_EvaluateBentAngle(p);
+}
+groupshared float saBentSharedZ[144];
+groupshared float4 saBentSharedAO[144];
+[numthreads(8,8,1)]
+void CSSolidBentFilter(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID,
+                   uint index : SV_GroupIndex)
+{
+    bool vertical = saPad.x > 0.5f;
+    int radius = clamp(int(saFilterRadius),0,5);
+    int pitch = 8 + 2*radius;
+    int2 origin = int2(group.xy)*8;
+    for (uint j=index; j<uint(pitch*8); j+=64u)
+    {
+        int along=int(j)%pitch-radius;
+        int across=int(j)/pitch;
+        int2 q=origin+(vertical?int2(across,along):int2(along,across));
+        float d=saFar; float4 v=SA_BentNeutral();
+        if(SA_HalfInside(q))
+        {
+            d=SA_Z(SA_Representative(q));
+            if(d<saFar) v=saBentInput.Load(int3(vertical?q:SA_AOAtlas(q),0));
+        }
+        saBentSharedZ[j]=d;
+        saBentSharedAO[j]=v;
+    }
+    // All lanes, including out-of-bounds lanes at the screen edge, must arrive.
+    GroupMemoryBarrierWithGroupSync();
+    int2 p=origin+int2(local.xy);
+    if(!SA_HalfInside(p)) return;
+    int center=(vertical?int(local.x):int(local.y))*pitch+
+               (vertical?int(local.y):int(local.x))+radius;
+    float z=saBentSharedZ[center];
+    if(z>=saFar) { saBentOutput[p]=SA_BentNeutral(); return; }
+    int2 sp=SA_Representative(p);
+    float3 P=SA_Position(sp,z);
+    float3 N=SA_Normal(sp,P,normalize(-P));
+    float footprint=4.0f*saTanHalf.y*z/saSize.y;
+    float tolerance=max(0.002f,max(footprint*1.5f,z*0.001f));
+    int2 axis=vertical?int2(0,1):int2(1,0);
+    float4 sum=0; float weight=0;
+    [loop] for(int k=-radius;k<=radius;++k)
+    {
+        float d=saBentSharedZ[center+k];
+        if(d>=saFar) continue;
+        int2 sq=SA_Representative(p+axis*k);
+        float residual=abs(dot(N,SA_Position(sq,d)-P));
+        float edge=SA_PlaneWeight(residual,tolerance*(1.0f+0.15f*abs(k)));
+        float w=float(radius+1-abs(k))*edge;
+        sum+=saBentSharedAO[center+k]*w; weight+=w;
+    }
+    saBentOutput[p]=weight>1e-6f?sum/weight:SA_BentNeutral();
+}
 float4 PSSolidHorizontal(float4 pos:SV_Position):SV_Target
 {
     return SA_Filter(int2(pos.xy),int2(1,0),true);
@@ -748,6 +924,82 @@ float4 SA_EvaluateComposite(int2 p)
     // Gracefully fade out if no reliable representative exists for a thin surface.
     return lerp(1.0f,sum/max(weight,1e-6f),smoothstep(0.0f,0.05f,weight));
 }
+
+#if ANCHOR_INDIRECT_AO != 0
+float4 SA_ReconstructIndirect(int2 p)
+{
+    float z=SA_Z(p); if(z>=saFar) return SA_BentNeutral();
+    // Preserve the existing fast/reference receiver-plane switch.
+    bool fast=saPad.y>0.5f && all(SA_Size()>1);
+    float3 P=0, N=0;
+    float2 gradient=0;
+    float invPlaneLength=0;
+    [branch] if(fast)
+    {
+        float3 plane=SA_ReciprocalPlane(p,z,gradient);
+        invPlaneLength=rsqrt(dot(plane,plane));
+    }
+    else
+    {
+        P=SA_Position(p,z);
+        N=SA_Normal(p,P,normalize(-P));
+    }
+    float2 hp=float2(p)*0.5f;
+    int2 center=int2(floor(hp+0.5f));
+    float footprint=2.0f*saTanHalf.y*z/saSize.y;
+    float tolerance=max(0.002f,max(footprint*1.5f,z*0.001f));
+    #if ANCHOR_INDIRECT_AO == 2
+    float4 sum=0;
+    #else
+    float sum=0;
+    #endif
+    float weight=0;
+    // Wider tent support avoids alternating exact/averaged half-resolution rows.
+    // Reject unrelated receiver planes before blending, including foreground edges.
+    [unroll] for(int y=-1;y<=1;++y)
+    [unroll] for(int x=-1;x<=1;++x)
+    {
+        int2 q=center+int2(x,y);
+        if(!SA_HalfInside(q)) continue;
+        float2 offset=abs(float2(q)-hp);
+        float2 tent=saturate(1.0f-offset/1.5f);
+        float spatial=tent.x*tent.y;
+        if(spatial<=0.0f) continue;
+        int2 sp=SA_Representative(q);
+        float sz=SA_Z(sp); if(sz>=saFar) continue;
+        // Algebraically equivalent to abs(dot(unitNormal, sampleP-centerP)).
+        float residual;
+        [branch] if(fast)
+            residual=abs((sz-z)+sz*dot(gradient,float2(sp-p)))*invPlaneLength;
+        else
+            residual=abs(dot(N,SA_Position(sp,sz)-P));
+        float w=spatial*SA_PlaneWeight(residual,tolerance);
+        #if ANCHOR_INDIRECT_AO == 2
+        sum+=saBentInput.Load(int3(q,0))*w;
+        #else
+        sum+=saHorizontal.Load(int3(q,0))*w;
+        #endif
+        weight+=w;
+    }
+    // Gracefully fade out if no reliable representative exists for a thin surface.
+    #if ANCHOR_INDIRECT_AO == 2
+    return lerp(SA_BentNeutral(),sum/max(weight,1e-6f),smoothstep(0.0f,0.05f,weight));
+    #else
+    return float4(lerp(1.0f,sum/max(weight,1e-6f),smoothstep(0.0f,0.05f,weight)),0,0,0);
+    #endif
+}
+
+int SA_IndirectMode() { return int(-saDebug); }
+float4 SA_ReadIndirect(int2 p)
+{
+    float4 data = SA_ReconstructIndirect(p);
+    #if ANCHOR_INDIRECT_AO == 2
+    return float4(data.r, SA_DecodeDelta(data.gba));
+    #else
+    return float4(data.r, 0, 0, 0);
+    #endif
+}
+#endif
 
 float4 PSSolidComposite(float4 pos:SV_Position):SV_Target
 {

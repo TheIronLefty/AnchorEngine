@@ -4,6 +4,7 @@
 // preserve the existing command-list, resource-state and fence dependencies.
 void Renderer::Render(FXMMATRIX view, const XMFLOAT3& camPos)
 {
+    EnsureEnvironmentResources();
     const UINT bb = swap_->GetCurrentBackBufferIndex();
     Frame& f = frames_[bb];
 

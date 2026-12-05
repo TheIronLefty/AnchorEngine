@@ -50,6 +50,41 @@ void DrawUI()
                 ImGui::SliderFloat("Sky diffuse", &g_directionalLight.skyDiffuse, 0.0f, 2.0f);
                 ImGui::SliderFloat("Sky reflections", &g_directionalLight.skyReflections, 0.0f, 2.0f);
                 ImGui::SliderFloat("Sun glow", &g_directionalLight.sunGlow, 0.0f, 2.0f);
+                if (ImGui::TreeNode("Environment Reflections"))
+                {
+                    auto& c = g_directionalLight;
+                    if (ImGui::BeginCombo("Cubemap resolution", std::to_string(c.environmentResolution).c_str()))
+                    {
+                        for (int n : {64,128,256,512,1024})
+                            if (ImGui::Selectable(std::to_string(n).c_str(), c.environmentResolution == n)) c.environmentResolution = n;
+                        ImGui::EndCombo();
+                    }
+                    int actual = 1;
+                    for (int n : {2,4,8})
+                        if (n <= c.environmentMSAA && g_renderer.SupportsEnvironmentMSAA(n)) actual = n;
+                    if (ImGui::BeginCombo("Hardware MSAA", actual == 1 ? "Off" : (std::to_string(actual)+"x").c_str()))
+                    {
+                        for (int n : {1,2,4,8})
+                            if (g_renderer.SupportsEnvironmentMSAA(n) && ImGui::Selectable(n == 1 ? "Off" : (std::to_string(n)+"x").c_str(), actual == n)) c.environmentMSAA = n;
+                        ImGui::EndCombo();
+                    }
+                    ImGui::TextDisabled("MSAA applies to mip 0; roughness mips remain single-sample.");
+                    ImGui::TreePop();
+                }
+                if (ImGui::TreeNode("2.5D Clouds"))
+                {
+                    auto& c = g_directionalLight;
+                    ImGui::Checkbox("Enable clouds", &c.cloudsEnabled);
+                    ImGui::SliderFloat("Coverage", &c.cloudCoverage, 0.f, 1.f);
+                    ImGui::SliderFloat("Altitude", &c.cloudAltitude, 200.f, 6000.f);
+                    ImGui::SliderFloat("Pattern scale", &c.cloudScale, 1000.f, 50000.f);
+                    ImGui::SliderFloat("Density", &c.cloudDensity, 0.f, 8.f);
+                    ImGui::SliderFloat("Edge softness", &c.cloudSoftness, .01f, .5f);
+                    ImGui::SliderFloat("Erosion", &c.cloudErosion, 0.f, .5f);
+                    ImGui::SliderFloat("Lighting", &c.cloudLighting, 0.f, 4.f);
+                    ImGui::SliderFloat("Wind speed", &c.cloudWind, 0.f, 100.f);
+                    ImGui::TreePop();
+                }
                 ImGui::TreePop();
             }
             if (ImGui::TreeNodeEx("Shadows", ImGuiTreeNodeFlags_DefaultOpen))

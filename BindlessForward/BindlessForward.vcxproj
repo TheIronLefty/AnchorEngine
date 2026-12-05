@@ -145,6 +145,7 @@
     <None Include="shaders\Depth\DepthAndShadow.hlsli" />
     <None Include="shaders\Lighting\Shadows.hlsli" />
     <None Include="shaders\Atmosphere\Sky.hlsli" />
+    <None Include="shaders\Atmosphere\Clouds.hlsli" />
     <None Include="shaders\Lighting\BRDF.hlsli" />
     <None Include="shaders\Lighting\ForwardLighting.hlsli" />
     <None Include="shaders\Postprocess\Tonemap.hlsli" />

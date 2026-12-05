@@ -1,5 +1,75 @@
 #include "RendererInternal.h"
 
+namespace
+{
+// Periodic value noise, baked once on CPU. All frequencies are integer periods.
+float CloudNoise(float u, float v, unsigned period, unsigned seed)
+{
+    const float x = u * period, y = v * period;
+    const unsigned ix = unsigned(x), iy = unsigned(y);
+    float fx = x - ix, fy = y - iy;
+    fx = fx * fx * (3.f - 2.f * fx);
+    fy = fy * fy * (3.f - 2.f * fy);
+    auto hash = [&](unsigned a, unsigned b)
+    {
+        uint32_t h = (a % period) * 374761393u + (b % period) * 668265263u + seed * 2246822519u;
+        h = (h ^ (h >> 13)) * 1274126177u;
+        return float((h ^ (h >> 16)) & 65535u) / 65535.f;
+    };
+    const float a = hash(ix, iy), b = hash(ix + 1, iy);
+    const float c = hash(ix, iy + 1), d = hash(ix + 1, iy + 1);
+    return (a + (b-a)*fx)*(1.f-fy) + (c+(d-c)*fx)*fy;
+}
+// Periodic cellular noise: distance to the nearest jittered feature point.
+float CloudWorley(float u, float v, int period, unsigned seed)
+{
+    const float x = u * period, y = v * period;
+    const int ix = int(x), iy = int(y);
+    float nearest = 10.f;
+    auto hash = [&](int a, int b, unsigned salt)
+    {
+        uint32_t h = uint32_t((a % period + period) % period) * 374761393u
+                   + uint32_t((b % period + period) % period) * 668265263u
+                   + (seed + salt) * 2246822519u;
+        h = (h ^ (h >> 13)) * 1274126177u;
+        return float((h ^ (h >> 16)) & 65535u) / 65535.f;
+    };
+    for (int j=-1; j<=1; ++j)
+        for (int i=-1; i<=1; ++i)
+        {
+            float dx = ix+i+.15f+.7f*hash(ix+i,iy+j,0)-x;
+            float dy = iy+j+.15f+.7f*hash(ix+i,iy+j,17)-y;
+            nearest = std::min(nearest, dx*dx+dy*dy);
+        }
+    return 1.f-std::min(1.f, std::sqrt(nearest));
+}
+const TextureData& CloudTexture()
+{
+    static const TextureData texture = [] {
+        TextureData t;
+        t.width = t.height = 512;
+        t.srgb = false;
+        t.pixels.resize(size_t(t.width)*t.height);
+        for (unsigned y=0; y<t.height; ++y)
+            for (unsigned x=0; x<t.width; ++x)
+            {
+                const float u=float(x)/t.width, v=float(y)/t.height;
+                auto byte = [](float f) { return uint32_t(255.f*f + .5f); };
+                // Broad weather mask, cellular billows, and independent edge detail.
+                const float weather = .75f*CloudNoise(u,v,3,1)+.25f*CloudNoise(u,v,6,2);
+                const float cells = .65f*CloudWorley(u,v,8,3)+.35f*CloudWorley(u,v,16,4);
+                const float r = .70f*weather+.30f*cells;
+                const float g = .65f*CloudWorley(u,v,24,5)+.35f*CloudWorley(u,v,48,6);
+                const float b = CloudWorley(u,v,64,7);
+                const float a = CloudNoise(u,v,96,8);
+                t.pixels[size_t(y)*t.width+x] = byte(r)|(byte(g)<<8)|(byte(b)<<16)|(byte(a)<<24);
+            }
+        return t;
+    }();
+    return texture;
+}
+}
+
 // ------------------------------------------------------------------------------------------------
 // Model upload
 // ------------------------------------------------------------------------------------------------
@@ -7,6 +77,7 @@ void Renderer::LoadModel(const ModelData& m)
 {
     WaitIdle();
     InvalidateShadowCache();
+    environmentValid_ = false;
 
     // Drop the previous scene (GPU is idle, so releasing is safe) and reset all bindless slots.
     resources_.clear();
@@ -58,6 +129,9 @@ void Renderer::LoadModel(const ModelData& m)
         texSlots.push_back(CreateTexture(texture, uploads, format));
     }
 
+    // Reserve a spare material-table descriptor for the sky, without changing
+    // existing material indices. If the table is full, clouds are disabled.
+    cloudSlot_ = texCount_ < kMaxTextures ? CreateTexture(CloudTexture(), uploads, DXGI_FORMAT_BC7_UNORM) : 0;
     editorTextureSlots_ = texSlots;
     editorOcclusionSlots_.assign(texSlots.size(), kMaxTextures);
     // All material textures have been allocated. Use spare slots for editor-only

@@ -7,6 +7,7 @@
 #include "Common/Geometry.hlsli"
 #include "Depth/DepthAndShadow.hlsli"
 #include "Lighting/Shadows.hlsli"
+#include "Atmosphere/Clouds.hlsli"
 #include "Atmosphere/Sky.hlsli"
 #include "Lighting/BRDF.hlsli"
 #include "Lighting/ForwardLighting.hlsli"

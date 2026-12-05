@@ -41,6 +41,17 @@
     fc.skySun = {fc.lightColor.x * energy * sunVisibility, fc.lightColor.y * energy * sunVisibility,
                  fc.lightColor.z * energy * sunVisibility, 4.0f};
     fc.skyParams = {at.atmosphereEnabled ? 1.0f : 0.0f, at.skyDiffuse, at.skyReflections, at.sunGlow};
+    fc.cloudParams = {at.cloudsEnabled && cloudSlot_ != 0 ? 1.f : 0.f,
+                      at.cloudCoverage, at.cloudAltitude, at.cloudScale};
+    fc.cloudShape = {at.cloudDensity, at.cloudSoftness, at.cloudErosion, at.cloudLighting};
+    // Integrate wind rather than multiplying absolute time by the current speed.
+    static ULONGLONG previousCloudTick = GetTickCount64();
+    static double cloudDistance = 0.0;
+    const ULONGLONG cloudTick = GetTickCount64();
+    cloudDistance += std::min(0.1, double(cloudTick - previousCloudTick) * 0.001) * at.cloudWind;
+    previousCloudTick = cloudTick;
+    fc.cloudMotion = {float(cloudSlot_), float(std::fmod(cloudDistance / at.cloudScale, 1.0)),
+                      float(std::fmod(cloudDistance * 0.37 / at.cloudScale, 1.0)), 0.f};
     const XMMATRIX invView = XMMatrixInverse(nullptr, view);
     const float tanHalfFov = tanf(kCameraFov * 0.5f);
     XMStoreFloat4(&fc.skyRight, XMVectorScale(invView.r[0], tanHalfFov * aspect));

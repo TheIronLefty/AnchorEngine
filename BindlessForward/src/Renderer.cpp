@@ -30,6 +30,17 @@ void Renderer::SetDirectionalLight(const DirectionalLightSettings& settings)
                                std::max(0.0f, std::min(1.0f, finiteOr(settings.color.y, 0.96f))),
                                std::max(0.0f, std::min(1.0f, finiteOr(settings.color.z, 0.88f)))};
     directionalLight_.atmosphereEnabled = settings.atmosphereEnabled;
+    directionalLight_.cloudsEnabled = settings.cloudsEnabled;
+    directionalLight_.environmentResolution = settings.environmentResolution;
+    directionalLight_.environmentMSAA = settings.environmentMSAA;
+    directionalLight_.cloudCoverage = ClampFloat(finiteOr(settings.cloudCoverage, .48f), 0.f, 1.f);
+    directionalLight_.cloudAltitude = ClampFloat(finiteOr(settings.cloudAltitude, 1500.f), 200.f, 6000.f);
+    directionalLight_.cloudScale = ClampFloat(finiteOr(settings.cloudScale, 12000.f), 1000.f, 50000.f);
+    directionalLight_.cloudDensity = ClampFloat(finiteOr(settings.cloudDensity, 2.f), 0.f, 8.f);
+    directionalLight_.cloudSoftness = ClampFloat(finiteOr(settings.cloudSoftness, .1f), .01f, .5f);
+    directionalLight_.cloudErosion = ClampFloat(finiteOr(settings.cloudErosion, .15f), 0.f, .5f);
+    directionalLight_.cloudLighting = ClampFloat(finiteOr(settings.cloudLighting, 1.5f), 0.f, 4.f);
+    directionalLight_.cloudWind = ClampFloat(finiteOr(settings.cloudWind, 15.f), 0.f, 100.f);
     directionalLight_.skyIntensity = ClampFloat(finiteOr(settings.skyIntensity, 1.0f), 0.0f, 4.0f);
     directionalLight_.skyDiffuse = ClampFloat(finiteOr(settings.skyDiffuse, 0.35f), 0.0f, 2.0f);
     directionalLight_.skyReflections = ClampFloat(finiteOr(settings.skyReflections, 0.65f), 0.0f, 2.0f);
@@ -209,7 +220,7 @@ void Renderer::Init(HWND hwnd, UINT w, UINT h)
     makeHeap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, kFrames * 2 + 4, false,
              rtvHeap_); // sRGB resolve, UNORM UI, then HDR scene
     makeHeap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 2 + kMaxCascades, false, dsvHeap_);
-    makeHeap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kAOBentFilteredUavSlot + 1, true, srvHeap_);
+    makeHeap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kEnvironmentSlot + 1, true, srvHeap_);
     dsvInc_ = dev_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
     rtvInc_ = dev_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
     srvInc_ = dev_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);

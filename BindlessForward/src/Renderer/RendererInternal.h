@@ -75,6 +75,7 @@ struct FrameConstants // matches cbuffer Frame in Forward.hlsl
     XMFLOAT4 skyParams;                                // enabled, diffuse, reflections, glow
     XMFLOAT4 skyRight, skyUp, skyForward;              // world-space frustum ray basis
     XMFLOAT4 shadowBiasOptions; // mode, normalized epsilon, plane slope limit, toward-light-only
+    XMFLOAT4 cloudParams, cloudShape, cloudMotion;
 };
 
 struct GpuMaterial // matches struct Material in Forward.hlsl (80 bytes)
@@ -98,7 +99,7 @@ float LinearToSrgb(float value)
     return value <= 0.0031308f ? value * 12.92f : 1.055f * std::pow(value, 1.0f / 2.4f) - 0.055f;
 }
 static_assert(sizeof(Vertex) == 20, "Vertex layout");
-static_assert(sizeof(FrameConstants) == 576, "Frame CB layout must match HLSL");
+static_assert(sizeof(FrameConstants) == 624, "Frame CB layout must match HLSL");
 constexpr UINT kCbSize = (sizeof(FrameConstants) + 255u) & ~255u;
 constexpr float kCameraNear = 0.1f, kCameraFar = 300.0f;
 constexpr float kCameraFov = XM_PIDIV4;

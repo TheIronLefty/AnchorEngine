@@ -14,7 +14,9 @@ void Renderer::CreatePipeline()
     D3D12_DESCRIPTOR_RANGE texRange = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, kMaxTextures, 0, 1, 0};
     D3D12_DESCRIPTOR_RANGE bufRange = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, kMaxBuffers, 0, 2, 0};
 
-    D3D12_DESCRIPTOR_RANGE shadowRange = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 3, 0};
+    D3D12_DESCRIPTOR_RANGE shadowRanges[] = {
+        {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 3, 0},
+        {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 1, 3, kEnvironmentSlot - kShadowSlot}};
     D3D12_ROOT_PARAMETER p[10] = {};
     p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     p[0].Constants = {0, 0, 20};
@@ -44,7 +46,7 @@ void Renderer::CreatePipeline()
     ss.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
     p[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-    p[5].DescriptorTable = {1, &shadowRange};
+    p[5].DescriptorTable = {2, shadowRanges};
     p[5].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     D3D12_STATIC_SAMPLER_DESC samplers[4] = {ss, ss, ss, ss};
     samplers[1].Filter = D3D12_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT;
@@ -199,6 +201,36 @@ void Renderer::CreatePipeline()
     sky.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
     sky.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_EQUAL;
     CHECK(dev_->CreateGraphicsPipelineState(&sky, IID_PPV_ARGS(&psoSky_)));
+
+    // Cache sky radiance in a dedicated HDR cube, independent of viewport size.
+    D3D12_FEATURE_DATA_D3D12_OPTIONS options = {};
+    environmentArray_ = SUCCEEDED(dev_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS,
+        &options, sizeof(options))) && options.VPAndRTArrayIndexFromAnyShaderFeedingRasterizerSupportedWithoutGSEmulation;
+    auto envVS = CompileShader(path, environmentArray_ ? "VSEnvironmentArray" : "VSEnvironment", "vs_5_1");
+    auto envPS = CompileShader(path, "PSEnvironment", "ps_5_1");
+    auto env = sky;
+    env.pRootSignature = shadowRootSig_.Get(); // no environment SRV while rendering it
+    env.VS = {envVS->GetBufferPointer(), envVS->GetBufferSize()};
+    env.PS = {envPS->GetBufferPointer(), envPS->GetBufferSize()};
+    env.DepthStencilState.DepthEnable = FALSE;
+    env.DSVFormat = DXGI_FORMAT_UNKNOWN;
+    env.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    CHECK(dev_->CreateGraphicsPipelineState(&env, IID_PPV_ARGS(&psoEnvironment_)));
+    environmentSampleSupported_[1] = true;
+    for (UINT samples : {2u, 4u, 8u})
+    {
+        D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS q = {env.RTVFormats[0], samples,
+            D3D12_MULTISAMPLE_QUALITY_LEVELS_FLAG_NONE, 0};
+        if (FAILED(dev_->CheckFeatureSupport(D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, &q, sizeof(q))) || !q.NumQualityLevels)
+            continue;
+        auto ms = env;
+        ms.SampleDesc = {samples, 0};
+        ms.RasterizerState.MultisampleEnable = TRUE;
+        environmentSampleSupported_[samples] = SUCCEEDED(dev_->CreateGraphicsPipelineState(&ms,
+            IID_PPV_ARGS(&environmentMSAAPso_[samples])));
+    }
+    EnsureEnvironmentResources();
+
 
     // glTF alphaMode=BLEND: conventional source-over blending. Keep depth
     // testing enabled, but do not write transparent surfaces into the depth buffer.
@@ -400,6 +432,73 @@ void Renderer::CreatePipeline()
             makeCompute(hdrFormat_ == DXGI_FORMAT_R11G11B10_FLOAT ? "CSSolidCompositePacked"
                                                                   : "CSSolidCompositeRGBA",
                         aoCompositeComputePSO_);
+        }
+    }
+}
+
+void Renderer::EnsureEnvironmentResources()
+{
+    UINT size = 256;
+    for (UINT candidate : {64u,128u,256u,512u,1024u})
+        if (directionalLight_.environmentResolution == int(candidate)) size = candidate;
+    UINT samples = 1;
+    for (UINT candidate : {2u,4u,8u})
+        if (int(candidate) <= directionalLight_.environmentMSAA && environmentSampleSupported_[candidate]) samples = candidate;
+    if (environment_ && size == environmentSize_ && samples == environmentSamples_) return;
+    if (environment_) WaitIdle(); // descriptors and resources may still be in flight
+    environment_.Reset();
+    environmentRtvs_.Reset();
+    environmentMSAA_.Reset();
+    environmentMSAARtvs_.Reset();
+    environmentSize_ = size;
+    environmentSamples_ = samples;
+    auto ed = Tex2DDesc(DXGI_FORMAT_R16G16B16A16_FLOAT, size, size,
+                        kEnvironmentMips, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    ed.DepthOrArraySize = 6;
+    auto eh = HeapProps(D3D12_HEAP_TYPE_DEFAULT);
+    CHECK(dev_->CreateCommittedResource(&eh, D3D12_HEAP_FLAG_NONE, &ed,
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&environment_)));
+    environment_->SetName(L"Cached sky and clouds");
+    D3D12_SHADER_RESOURCE_VIEW_DESC es = {};
+    es.Format = ed.Format;
+    es.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
+    es.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    es.TextureCube.MipLevels = kEnvironmentMips;
+    dev_->CreateShaderResourceView(environment_.Get(), &es, SrvCpu(kEnvironmentSlot));
+    D3D12_DESCRIPTOR_HEAP_DESC er = {};
+    er.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+    er.NumDescriptors = (environmentArray_ ? 1 : 6) * kEnvironmentMips;
+    CHECK(dev_->CreateDescriptorHeap(&er, IID_PPV_ARGS(&environmentRtvs_)));
+    auto handle = environmentRtvs_->GetCPUDescriptorHandleForHeapStart();
+    for (UINT mip = 0; mip < kEnvironmentMips; ++mip)
+        for (UINT face = 0; face < (environmentArray_ ? 1u : 6u); ++face)
+        {
+            D3D12_RENDER_TARGET_VIEW_DESC rv = {};
+            rv.Format = ed.Format;
+            rv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
+            rv.Texture2DArray = {mip, face, environmentArray_ ? 6u : 1u, 0};
+            dev_->CreateRenderTargetView(environment_.Get(), &rv, handle);
+            handle.ptr += rtvInc_;
+        }
+    environmentValid_ = false;
+    if (samples > 1)
+    {
+        ed.MipLevels = 1;
+        ed.SampleDesc = {samples, 0};
+        CHECK(dev_->CreateCommittedResource(&eh, D3D12_HEAP_FLAG_NONE, &ed,
+            D3D12_RESOURCE_STATE_RESOLVE_SOURCE, nullptr, IID_PPV_ARGS(&environmentMSAA_)));
+        environmentMSAA_->SetName(L"Environment MSAA capture");
+        er.NumDescriptors = environmentArray_ ? 1 : 6;
+        CHECK(dev_->CreateDescriptorHeap(&er, IID_PPV_ARGS(&environmentMSAARtvs_)));
+        auto h = environmentMSAARtvs_->GetCPUDescriptorHandleForHeapStart();
+        for (UINT face = 0; face < er.NumDescriptors; ++face)
+        {
+            D3D12_RENDER_TARGET_VIEW_DESC rv = {};
+            rv.Format = ed.Format;
+            rv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY;
+            rv.Texture2DMSArray = {face, environmentArray_ ? 6u : 1u};
+            dev_->CreateRenderTargetView(environmentMSAA_.Get(), &rv, h);
+            h.ptr += rtvInc_;
         }
     }
 }

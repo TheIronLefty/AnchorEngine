@@ -12,6 +12,17 @@ struct DirectionalLightSettings
     float intensity = 10.0f;
     DirectX::XMFLOAT3 color = {1.0f, 0.96f, 0.88f};
     bool atmosphereEnabled = true;
+    bool cloudsEnabled = true;
+    float cloudCoverage = 0.65f;
+    float cloudAltitude = 1500.0f;
+    float cloudScale = 12000.0f;
+    float cloudDensity = 5.0f;
+    float cloudSoftness = 0.50f;
+    float cloudErosion = 0.15f;
+    float cloudLighting = 1.5f;
+    float cloudWind = 15.0f;
+    int environmentResolution = 256;
+    int environmentMSAA = 1;
     float skyIntensity = 1.0f;
     float skyDiffuse = 1.0f;
     float skyReflections = 1.0f;
@@ -84,6 +95,7 @@ class Renderer
     void InitImGui(HWND hwnd); // call after Init
     void BeginUI();            // starts an ImGui frame; build UI after this, then call Render()
     void Resize(UINT width, UINT height);
+    bool SupportsEnvironmentMSAA(UINT count) const { return count < 9 && environmentSampleSupported_[count]; }
     void SetDirectionalLight(const DirectionalLightSettings& settings);
     void SetShadows(const ShadowSettings& settings);
     void SetACES(bool enabled, float exposureEV)
@@ -187,6 +199,8 @@ class Renderer
     static constexpr UINT kAOBentFilteredSlot = kAOBentRawSlot + 1;
     static constexpr UINT kAOBentRawUavSlot = kAOBentFilteredSlot + 1;
     static constexpr UINT kAOBentFilteredUavSlot = kAOBentRawUavSlot + 1;
+    static constexpr UINT kEnvironmentSlot = kAOBentFilteredUavSlot + 1;
+    static constexpr UINT kEnvironmentMips = 6;
     static constexpr UINT kMaxCascades = 4;
 
   private:
@@ -217,6 +231,7 @@ class Renderer
 
     void CreateSizeDependent();
     void CreatePipeline();
+    void EnsureEnvironmentResources();
     void EnsureShadowMaps();
     D3D12_CPU_DESCRIPTOR_HANDLE ShadowDsv(UINT cascade) const;
     void ClearBindlessSlots();
@@ -297,7 +312,18 @@ class Renderer
     ComPtr<ID3D12PipelineState> psoShadow_, psoShadowMask_;
     // [bias preset][filter mode][opaque/masked]; immutable rasterizer state.
     ComPtr<ID3D12PipelineState> psoShadowCasterBias_[2][3][2];
-    ComPtr<ID3D12PipelineState> psoSky_;
+    ComPtr<ID3D12PipelineState> psoSky_, psoEnvironment_;
+    ComPtr<ID3D12Resource> environment_, environmentMSAA_;
+    ComPtr<ID3D12DescriptorHeap> environmentMSAARtvs_;
+    ComPtr<ID3D12PipelineState> environmentMSAAPso_[9];
+    bool environmentSampleSupported_[9] = {};
+    UINT environmentSize_ = 0, environmentSamples_ = 0;
+    ComPtr<ID3D12DescriptorHeap> environmentRtvs_;
+    bool environmentArray_ = false;
+    bool environmentValid_ = false;
+    float environmentKey_[32] = {};
+    DirectX::XMFLOAT3 environmentCamera_{};
+    DirectX::XMFLOAT2 environmentWind_{};
     ComPtr<ID3D12PipelineState> pso_;      // opaque + mask
     std::vector<size_t> editorSelection_;
     ComPtr<ID3D12PipelineState> psoOutline_;
@@ -309,5 +335,6 @@ class Renderer
     std::vector<UINT> editorOcclusionSlots_;
     ComPtr<ID3D12Resource> materialBuf_;
     std::vector<Draw> draws_;
+    UINT cloudSlot_ = 0;
     UINT texCount_ = 0, bufCount_ = 0;
 };

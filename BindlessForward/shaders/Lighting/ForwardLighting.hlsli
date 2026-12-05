@@ -107,6 +107,8 @@ float4 PSMain(VSOut i) : SV_Target
         float3 envF = F0 + (1.0f - F0) * (grazing2 * grazing2 * grazing);
         float3 R = reflect(-V, N);
         float3 env = SkyRadiance(R, L, roughness * roughness);
+        [branch] if (gCloudParams.x > .5f && gCloudParams.y > 0.f)
+            env = gEnvironment.SampleLevel(gSampler, R, roughness * roughness * 5.f).rgb;
         float3 diffuseSky = irradiance * albedo * (1.0f - metallic) * (1.0f - envF) * gSkyParams.y;
         float3 specSky = env * envF * (1.0f - 0.5f * roughness) * gSkyParams.z;
         ambientDiffuse = diffuseSky * ao;

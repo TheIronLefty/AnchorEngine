@@ -9,8 +9,14 @@ struct DirectionalLightSettings
 {
     float azimuthDegrees = 127.9f;
     float elevationDegrees = 60.3f;
-    float intensity = 1.0f;
+    float intensity = 2.0f;
     DirectX::XMFLOAT3 color = { 1.0f, 0.96f, 0.88f };
+    bool atmosphereEnabled = true;
+    float skyIntensity = 1.0f;
+    float skyDiffuse = 1.0f;
+    float skyReflections = 1.0f;
+    float sunGlow = 1.0f;
+    bool glassReflections = true; // artistic glass approximation for BLEND materials
 };
 
 // Directional cascaded shadow maps. Bias values are receiver-side, in shadow texels.
@@ -24,9 +30,25 @@ struct ShadowSettings
     float splitLambda = 0.65f;
     float cascadeBlend = 0.10f;
     float distanceFade = 0.10f;
-    float depthBias = 0.6f;
-    float slopeBias = 1.5f;
+    float depthBias = 1.0f;
+    float slopeBias = 2.0f;
     float strength = 1.0f;
+    bool cacheEnabled = true;
+    float cachePadding = 0.15f; // extra half-width for camera motion, not extra texture memory
+    int cacheMaxAge = 0; // 0 = reuse indefinitely while coverage remains valid
+};
+
+struct SolidAngleSettings
+{
+    bool enabled = true;
+    int quality = 0; // 8, 16, 48 depth samples
+    float radius = 1.25f;
+    float power = 4.0f;
+    float strength = 1.0f;
+    float fadeDistance = 100.0f;
+    bool distanceScale = false;
+    int filterRadius = 4;
+    int debugMode = 0; // 0 off, 1 filtered, 2 raw, 3 depth, 4 normals
 };
 
 // Minimal D3D12 forward renderer.
@@ -51,6 +73,14 @@ public:
     void Resize(UINT width, UINT height);
     void SetDirectionalLight(const DirectionalLightSettings& settings);
     void SetShadows(const ShadowSettings& settings);
+    void SetACES(bool enabled, float exposureEV) { acesEnabled_ = enabled; exposureEV_ = exposureEV; }
+    void SetSolidAngle(const SolidAngleSettings& settings) { solidAngle_ = settings; }
+    bool UsesPackedHDR() const { return hdrFormat_ == DXGI_FORMAT_R11G11B10_FLOAT; }
+    // Call after any future caster transform, geometry, alpha-mask or material edit.
+    void InvalidateShadowCache();
+    UINT GetShadowUpdates() const { return shadowUpdates_; }
+    UINT GetShadowReuses() const { return shadowReuses_; }
+    UINT64 GetShadowTriangles() const { return shadowTriangles_; }
     void Render(DirectX::FXMMATRIX view, const DirectX::XMFLOAT3& camPos);
 
     void SetVSync(bool on) { vsync_ = on; }
@@ -64,6 +94,11 @@ public:
     static constexpr UINT kMaxBuffers  = 256;
     static constexpr UINT kImGuiSlot   = kMaxTextures + kMaxBuffers;
     static constexpr UINT kShadowSlot  = kImGuiSlot + 1;
+    static constexpr UINT kHdrSlot = kShadowSlot + 1;
+    static constexpr UINT kDepthSlot = kHdrSlot + 1;
+    static constexpr UINT kAOLinearSlot = kDepthSlot + 1;
+    static constexpr UINT kAORawSlot = kAOLinearSlot + 1;
+    static constexpr UINT kAOFilteredSlot = kAORawSlot + 1;
     static constexpr UINT kMaxCascades = 4;
 
 private:
@@ -107,6 +142,18 @@ private:
     DirectionalLightSettings directionalLight_{};
     ShadowSettings shadowSettings_{};
     UINT shadowResolution_ = 0, shadowCascadeCount_ = 0;
+    struct CachedCascade
+    {
+        bool valid = false;
+        DirectX::XMFLOAT4X4 matrix{};
+        float x = 0, y = 0, radius = 0, minZ = 0, maxZ = 0;
+        float depthPerTexel = 0;
+        UINT64 lastUpdate = 0;
+    };
+    CachedCascade shadowCache_[kMaxCascades]{};
+    UINT64 shadowFrame_ = 0;
+    UINT shadowUpdates_ = 0, shadowReuses_ = 0;
+    UINT64 shadowTriangles_ = 0;
     UINT dsvInc_ = 0;
 
     ComPtr<IDXGIFactory6>              factory_;
@@ -116,7 +163,16 @@ private:
     ComPtr<ID3D12DescriptorHeap>       rtvHeap_, dsvHeap_, srvHeap_;
     UINT                               rtvInc_ = 0, srvInc_ = 0;
     ComPtr<ID3D12Resource>             backBuffers_[kFrames];
-    ComPtr<ID3D12Resource>             depth_, shadowMap_;
+    ComPtr<ID3D12Resource>             depth_, shadowMap_, hdrScene_;
+    DXGI_FORMAT hdrFormat_ = DXGI_FORMAT_R11G11B10_FLOAT;
+    ComPtr<ID3D12RootSignature> tonemapRoot_;
+    ComPtr<ID3D12PipelineState> tonemapPSO_;
+    SolidAngleSettings solidAngle_{};
+    ComPtr<ID3D12Resource> aoLinear_, aoRaw_, aoFiltered_;
+    ComPtr<ID3D12RootSignature> aoRoot_;
+    ComPtr<ID3D12PipelineState> aoDepthPSO_, aoPSO_, aoFilterPSO_, aoVerticalPSO_, aoCompositePSO_, aoDebugPSO_;
+    bool acesEnabled_ = true;
+    float exposureEV_ = 0.0f;
     Frame                              frames_[kFrames];
     ComPtr<ID3D12GraphicsCommandList>  cmd_;
     ComPtr<ID3D12Fence>                fence_;
@@ -124,6 +180,7 @@ private:
     HANDLE                             fenceEvent_ = nullptr;
     ComPtr<ID3D12RootSignature>        rootSig_, shadowRootSig_;
     ComPtr<ID3D12PipelineState>        psoShadow_, psoShadowMask_;
+    ComPtr<ID3D12PipelineState>        psoSky_;
     ComPtr<ID3D12PipelineState>        pso_;      // opaque + mask
     ComPtr<ID3D12PipelineState>        psoBlend_; // alpha blended, depth test on / depth writes off
 

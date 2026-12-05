@@ -20,7 +20,7 @@ ConstantBuffer<PerDraw> gDraw : register(b0);
 cbuffer Frame : register(b1)
 {
     row_major float4x4 gViewProj;
-    float3 gCamPos;     float _p0;
+    float3 gCamPos;     float gGlassReflections;
     float3 gLightDir;   float gLightIntensity; // direction light rays travel + direct-light multiplier
     float3 gLightColor; float gAmbient;
     row_major float4x4 gShadowMatrices[4];
@@ -28,6 +28,9 @@ cbuffer Frame : register(b1)
     float4 gShadowDepthPerTexel;
     float4 gShadowParams; // inv resolution, depth bias, slope bias, strength
     uint gShadowCascadeCount; uint gShadowFilterMode; float gShadowBlend; float gShadowFade;
+    float4 gSkyZenith, gSkyHorizon, gSkyGround, gSkySun;
+    float4 gSkyParams;
+    float4 gSkyRight, gSkyUp, gSkyForward;
 };
 
 struct Material
@@ -214,6 +217,45 @@ float DirectionalShadow(float3 worldPos, float geometricNdotL)
     return lerp(1.0f, visibility, gShadowParams.w);
 }
 
+// Analytical sky radiance: no LUTs, raymarching, or environment textures.
+// Blur the gradient and solar lobe analytically for rough reflections.
+float3 SkyRadiance(float3 dir, float3 sunDir, float blur)
+{
+    float h = saturate(dir.y);
+    float3 upper = lerp(gSkyHorizon.rgb, gSkyZenith.rgb, h * (2.0f - h));
+    float3 sky = lerp(upper, gSkyGround.rgb, saturate(-dir.y * 3.0f));
+    sky = lerp(sky, (gSkyZenith.rgb + gSkyHorizon.rgb + gSkyGround.rgb) * (1.0f/3.0f), blur);
+    float s = saturate(dot(dir, sunDir));
+    float s2 = s*s;
+    float s4 = s2*s2;
+    float s8 = s4*s4;
+    float s16 = s8*s8;
+    return sky + gSkySun.rgb * (gSkyParams.w * lerp(s16, s4 * 0.25f, blur));
+}
+
+struct SkyVSOut { float4 pos : SV_Position; float3 ray : TEXCOORD0; };
+SkyVSOut VSSky(uint id : SV_VertexID)
+{
+    float2 uv = float2((id << 1u) & 2u, id & 2u);
+    float2 ndc = uv * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f);
+    SkyVSOut o;
+    o.pos = float4(ndc, 1.0f, 1.0f);
+    o.ray = gSkyForward.xyz + ndc.x * gSkyRight.xyz + ndc.y * gSkyUp.xyz;
+    return o;
+}
+[earlydepthstencil]
+float4 PSSky(SkyVSOut i) : SV_Target
+{
+    float3 dir = normalize(i.ray);
+    float3 sun = -gLightDir;
+    float3 sky = SkyRadiance(dir, sun, 0.0f);
+    // Small visual sun disk; direct GGX already represents the solar specular lobe.
+    float c = dot(dir, sun);
+    float aa = max(fwidth(c), 0.000002f);
+    float disk = smoothstep(0.99996f - aa, 0.99996f + aa, c);
+    return float4(sky + gSkySun.rgb * (gSkySun.w * disk), 1.0f);
+}
+
 float3 FresnelSchlick(float cosTheta, float3 F0)
 {
     return F0 + (1.0f - F0) * pow(1.0f - saturate(cosTheta), 5.0f);
@@ -299,15 +341,274 @@ float4 PSMain(VSOut i) : SV_Target
     float aoSample = gTextures[m.occlusionTexture].Sample(gSampler, i.uv).r;
     float ao = lerp(1.0f, aoSample, saturate(m.occlusionStrength));
     float hemi = 0.5f + 0.5f * N.y;
-    float3 ambient = (albedo * (1.0f - metallic) * hemi + F0 * 0.25f) * (gAmbient * ao);
+    float3 ambientDiffuse = albedo * (1.0f - metallic) * hemi * (gAmbient * ao);
+    float3 ambientSpecular = F0 * 0.25f * (gAmbient * ao);
+    [branch] if (gSkyParams.x > 0.5f)
+    {
+        // Approximate hemispherical diffuse irradiance and roughness-filtered sky specular.
+        float3 irradiance = lerp(gSkyGround.rgb, (gSkyZenith.rgb + gSkyHorizon.rgb)*0.5f, hemi);
+        float grazing = 1.0f - NdotV;
+        float grazing2 = grazing * grazing;
+        float3 envF = F0 + (1.0f - F0) * (grazing2 * grazing2 * grazing);
+        float3 R = reflect(-V, N);
+        float3 env = SkyRadiance(R, L, roughness * roughness);
+        float3 diffuseSky = irradiance * albedo * (1.0f - metallic) * (1.0f - envF) * gSkyParams.y;
+        float3 specSky = env * envF * (1.0f - 0.5f * roughness) * gSkyParams.z;
+        ambientDiffuse = diffuseSky * ao;
+        ambientSpecular = specSky * ao;
+    }
     float3 emissive = m.emissiveFactor * gTextures[m.emissiveTexture].Sample(gSampler, i.uv).rgb;
 
     float3 directRadiance = gLightColor * gLightIntensity;
     float visibility = 1.0f;
     [branch] if (NdotL > 0.0f && gLightIntensity > 0.0f)
         visibility = DirectionalShadow(i.worldPos, dot(geometricN, L));
-    float3 color = (diffuse + specular) * directRadiance * (NdotL * visibility) + ambient + emissive;
-    // BLEND materials use base-color alpha with the source-over blend PSO.
-    float outputAlpha = m.alphaMode == 2u ? baseColor.a : 1.0f;
-    return float4(color, outputAlpha);
+    float3 directScale = directRadiance * (NdotL * visibility);
+    float3 diffuseLighting = diffuse * directScale + ambientDiffuse;
+    float3 specularLighting = specular * directScale + ambientSpecular;
+    float3 color = diffuseLighting + specularLighting + emissive;
+    if (m.alphaMode == 2u)
+    {
+        float opacity = saturate(baseColor.a);
+        // Standard glTF coverage, expressed as premultiplied RGB.
+        if (gGlassReflections < 0.5f)
+            return float4(color * opacity, opacity);
+
+        // Artistic dielectric glass: preserve specular reflection even at low opacity.
+        // Metallic alpha remains coverage rather than dielectric transmission.
+        float grazing = 1.0f - NdotV;
+        float grazing2 = grazing * grazing;
+        float fresnel = 0.04f + 0.96f * grazing2 * grazing2 * grazing;
+        float dielectric = 1.0f - metallic;
+        float reflectionWeight = lerp(opacity, 1.0f, dielectric);
+        float outputAlpha = opacity + (1.0f - opacity) * fresnel * dielectric;
+        return float4((diffuseLighting + emissive) * opacity +
+                      specularLighting * reflectionWeight, outputAlpha);
+    }
+    return float4(color, 1.0f);
+}
+
+// ACES Filmic fit (Krzysztof Narkowicz), not the full ACES RRT/ODT.
+// Linear Rec.709 input/output; the sRGB RTV performs display encoding.
+Texture2D<float4> gHdrScene : register(t0, space4);
+cbuffer TonemapSettings : register(b2)
+{
+    float gACESEnabled;
+    float gExposureEV;
+};
+float4 VSTonemap(uint vid : SV_VertexID) : SV_Position
+{
+    float2 uv = float2((vid << 1) & 2, vid & 2);
+    return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
+}
+float3 ACESFilm(float3 x)
+{
+    const float a = 2.51f;
+    const float b = 0.03f;
+    const float c = 2.43f;
+    const float d = 0.59f;
+    const float e = 0.14f;
+    return saturate((x * (a * x + b)) / (x * (c * x + d) + e));
+}
+float4 PSTonemap(float4 pos : SV_Position) : SV_Target
+{
+    float3 hdr = max(gHdrScene.Load(int3(int2(pos.xy), 0)).rgb, 0.0f);
+    hdr = min(hdr * exp2(clamp(gExposureEV, -6.0f, 6.0f)), 65504.0f);
+    [branch] if (gACESEnabled > 0.5f) hdr = ACESFilm(hdr);
+    return float4(saturate(hdr), 1.0f); // sRGB RTV encodes exactly once.
+}
+
+// Solid-angle ambient visibility. Independent implementation of the geometric
+// method, inspired by the documented iMMERSE MXAO solid-angle mode.
+// D3D LH camera, +Z forward. Half-resolution AO with full-resolution phase depth.
+Texture2D<float> saDeviceDepth : register(t0, space5);
+Texture2D<float> saLinearAtlas : register(t1, space5);
+Texture2D<float> saVisibilityAtlas : register(t2, space5);
+Texture2D<float> saHorizontal : register(t3, space5);
+cbuffer SolidAngleConstants : register(b3)
+{
+    float2 saSize; float2 saTanHalf;
+    float saNear; float saFar; float saRadius; float saPower;
+    float saStrength; float saFade; float saQuality; float saFilterRadius;
+    float saDistanceScale; float saDebug; float2 saPad;
+};
+static const float SA_PI = 3.14159265359f;
+int2 SA_Size() { return int2(saSize); }
+int2 SA_Tile() { return (SA_Size() + 3) / 4; }
+int2 SA_HalfSize() { return (SA_Size()+1)/2; }
+int2 SA_AOTile() { return (SA_HalfSize()+3)/4; }
+int2 SA_AOAtlas(int2 p) { return (p % 4)*SA_AOTile()+p/4; }
+int2 SA_AOScreen(int2 a) { return (a % SA_AOTile())*4+a/SA_AOTile(); }
+bool SA_HalfInside(int2 p) { return all(p>=0) && all(p<SA_HalfSize()); }
+int2 SA_Representative(int2 p) { return min(p*2,SA_Size()-1); }
+bool SA_Inside(int2 p) { return all(p >= 0) && all(p < SA_Size()); }
+int2 SA_Clamp(int2 p) { return clamp(p, int2(0,0), SA_Size()-1); }
+int2 SA_Atlas(int2 p) { return (p % 4) * SA_Tile() + p / 4; }
+int2 SA_Screen(int2 a) { return (a % SA_Tile()) * 4 + a / SA_Tile(); }
+float SA_Z(int2 p) { return saLinearAtlas.Load(int3(SA_Atlas(SA_Clamp(p)),0)); }
+float3 SA_Position(int2 p, float z)
+{
+    float2 uv = (float2(p)+0.5f)/saSize;
+    return float3((uv*float2(2,-2)+float2(-1,1))*saTanHalf*z,z);
+}
+float4 PSSolidDepth(float4 pos:SV_Position):SV_Target
+{
+    int2 p=SA_Screen(int2(pos.xy));
+    if (!SA_Inside(p)) return saFar;
+    float d=saDeviceDepth.Load(int3(p,0));
+    return d >= 1.0f ? saFar : saNear / max(1.0f-d*(1.0f-saNear/saFar),1e-8f);
+}
+float3 SA_Normal(int2 p,float3 center,float3 viewDir)
+{
+    int2 l=SA_Clamp(p-int2(1,0)), r=SA_Clamp(p+int2(1,0));
+    int2 u=SA_Clamp(p-int2(0,1)), b=SA_Clamp(p+int2(0,1));
+    float3 dl=center-SA_Position(l,SA_Z(l)), dr=SA_Position(r,SA_Z(r))-center;
+    float3 du=center-SA_Position(u,SA_Z(u)), db=SA_Position(b,SA_Z(b))-center;
+    float3 dx=(p.x==0 || (p.x<SA_Size().x-1 && abs(dr.z)<abs(dl.z)))?dr:dl;
+    float3 dy=(p.y==0 || (p.y<SA_Size().y-1 && abs(db.z)<abs(du.z)))?db:du;
+    float3 n=cross(dx,dy); float n2=dot(n,n);
+    if(n2<1e-20f) return viewDir;
+    n*=rsqrt(n2); return dot(n,viewDir)<0?-n:n;
+}
+// Static stratification: 16 angle phases and a separate radial phase. No frame noise.
+float2 SA_Phase(int2 p)
+{
+    uint phase=uint((p.x&3)+4*(p.y&3));
+    return (float2((phase*5u+3u)&15u,(phase*9u+7u)&15u)+0.5f)/16.0f;
+}
+float SA_Horizon(int2 p,float3 origin,float3 viewDir,float tangentCos,float invRadius2,float bias)
+{
+    if(!SA_Inside(p)) return tangentCos;
+    float z=SA_Z(p); if(z>=saFar) return tangentCos;
+    float3 offset=SA_Position(p,z)-origin-viewDir*bias;
+    float d2=dot(offset,offset);
+    if(d2<1e-10f) return tangentCos;
+    float candidate=dot(offset,viewDir)*rsqrt(d2);
+    // Smooth distance attenuation; no hard world-space cut-off at the horizon.
+    return tangentCos+max(0.0f,candidate-tangentCos)/(1.0f+d2*invRadius2);
+}
+float4 PSSolidAngle(float4 pos:SV_Position):SV_Target
+{
+    int2 halfPixel=SA_AOScreen(int2(pos.xy));
+    if(!SA_HalfInside(halfPixel)) return 1;
+    int2 p=SA_Representative(halfPixel);
+    float z=SA_Z(p); if(z>=saFar || z>=saFade) return 1;
+    float3 P=SA_Position(p,z), V=normalize(-P), N=SA_Normal(p,P,V);
+    float unitsPerPixel=2.0f*saTanHalf.y*z/saSize.y;
+    float R=max(saRadius,0.001f);
+    // Optional distance scaling preserves the projected footprint, anchored at 5 scene units.
+    if(saDistanceScale>0.5f) R*=z/5.0f;
+    float projected=min(R/max(unitsPerPixel,1e-8f),length(saSize));
+    if(projected<1.0f) return 1;
+    float invR2=rcp(R*R), bias=min(R*0.01f,unitsPerPixel*0.5f);
+    int quality=int(saQuality);
+    int slices=quality==2?3:2;
+    int steps=quality==0?2:(quality==1?4:8);
+    float2 phase=SA_Phase(halfPixel);
+    float sum=0, norm=0;
+    [loop] for(int i=0;i<slices;++i)
+    {
+        float sn,cs; sincos(SA_PI*(float(i)+phase.x)/float(slices),sn,cs);
+        float2 screenDir=float2(cs,-sn);
+        float3 T=float3(cs,sn,0); T-=V*dot(T,V); T*=rsqrt(max(dot(T,T),1e-8f));
+        float normalV=max(dot(N,V),0.0f), normalT=dot(N,T);
+        float w=sqrt(normalV*normalV+normalT*normalT);
+        if(w<1e-5f) continue;
+        // Unoccluded arc in this plane spans PI; each side starts at its tangent.
+        float tangent=clamp(normalT/w,-1.0f,1.0f);
+        float hp=-tangent, hm=tangent;
+        int2 last=int2(0,0);
+        [loop] for(int j=0;j<steps;++j)
+        {
+            float t=(float(j)+phase.y)/float(steps);
+            float distance=max(1.0f,projected*t*t);
+            int2 delta=int2(round(screenDir*distance));
+            if(all(delta==0) || all(delta==last)) continue;
+            last=delta;
+            hp=max(hp,SA_Horizon(p+delta,P,V,-tangent,invR2,bias));
+            hm=max(hm,SA_Horizon(p-delta,P,V, tangent,invR2,bias));
+        }
+        // Uniform angular visibility rather than cosine-weighted integration.
+        sum+=w*(acos(clamp(hp,-1.0f,1.0f))+acos(clamp(hm,-1.0f,1.0f)))/SA_PI;
+        norm+=w;
+    }
+    float visibility=norm>1e-5f?saturate(sum/norm):1;
+    visibility=lerp(visibility,1.0f,smoothstep(saFade*0.75f,saFade,z));
+    visibility=lerp(1.0f,pow(visibility,saPower),saturate(saStrength));
+    return lerp(1.0f,visibility,saturate(projected-1.0f));
+}
+float SA_Raw(int2 p) { return saVisibilityAtlas.Load(int3(SA_AOAtlas(clamp(p,int2(0,0),SA_HalfSize()-1)),0)); }
+float SA_HalfZ(int2 p) { return SA_Z(SA_Representative(clamp(p,int2(0,0),SA_HalfSize()-1))); }
+// Measure separation perpendicular to the receiver plane, not along camera Z.
+// A perspective-projected plane is linear in reciprocal depth, not in depth.
+float SA_PlaneWeight(float residual,float tolerance)
+{
+    float t=saturate(residual/max(tolerance,1e-6f));
+    return 1.0f-t*t*(3.0f-2.0f*t);
+}
+float SA_Filter(int2 p,int2 axis,bool horizontal)
+{
+    int2 sp=SA_Representative(p);
+    float z=SA_Z(sp); if(z>=saFar) return 1;
+    float3 P=SA_Position(sp,z);
+    float3 N=SA_Normal(sp,P,normalize(-P));
+    float footprint=4.0f*saTanHalf.y*z/saSize.y;
+    float tolerance=max(0.002f,max(footprint*1.5f,z*0.001f));
+    int radius=int(saFilterRadius);
+    float sum=0,weight=0;
+    [loop] for(int k=-radius;k<=radius;++k)
+    {
+        int2 q=p+axis*k; if(!SA_HalfInside(q)) continue;
+        int2 sq=SA_Representative(q);
+        float d=SA_Z(sq); if(d>=saFar) continue;
+        float residual=abs(dot(N,SA_Position(sq,d)-P));
+        float edge=SA_PlaneWeight(residual,tolerance*(1.0f+0.15f*abs(k)));
+        float w=float(radius+1-abs(k))*edge;
+        float v=horizontal?SA_Raw(q):saHorizontal.Load(int3(q,0));
+        sum+=v*w; weight+=w;
+    }
+    return weight>1e-6f?sum/weight:1.0f;
+}
+float4 PSSolidHorizontal(float4 pos:SV_Position):SV_Target
+{
+    return SA_Filter(int2(pos.xy),int2(1,0),true);
+}
+float4 PSSolidVertical(float4 pos:SV_Position):SV_Target
+{
+    return SA_Filter(int2(pos.xy),int2(0,1),false);
+}
+// Filtered AO is in ordinary half-resolution screen order in t3.
+float4 PSSolidComposite(float4 pos:SV_Position):SV_Target
+{
+    int2 p=int2(pos.xy);
+    float z=SA_Z(p); if(z>=saFar) return 1;
+    if(saDebug==2.0f) return SA_Raw(p/2);
+    if(saDebug==3.0f) return z/saFar;
+    float3 P=SA_Position(p,z);
+    float3 N=SA_Normal(p,P,normalize(-P));
+    if(saDebug==4.0f) return float4(N*0.5f+0.5f,1);
+    float2 hp=float2(p)*0.5f;
+    int2 center=int2(floor(hp+0.5f));
+    float footprint=2.0f*saTanHalf.y*z/saSize.y;
+    float tolerance=max(0.002f,max(footprint*1.5f,z*0.001f));
+    float sum=0,weight=0;
+    // Wider tent support avoids alternating exact/averaged half-resolution rows.
+    // Reject unrelated receiver planes before blending, including foreground edges.
+    [unroll] for(int y=-1;y<=1;++y)
+    [unroll] for(int x=-1;x<=1;++x)
+    {
+        int2 q=center+int2(x,y);
+        if(!SA_HalfInside(q)) continue;
+        float2 offset=abs(float2(q)-hp);
+        float2 tent=saturate(1.0f-offset/1.5f);
+        float spatial=tent.x*tent.y;
+        if(spatial<=0.0f) continue;
+        int2 sp=SA_Representative(q);
+        float sz=SA_Z(sp); if(sz>=saFar) continue;
+        float residual=abs(dot(N,SA_Position(sp,sz)-P));
+        float w=spatial*SA_PlaneWeight(residual,tolerance);
+        sum+=saHorizontal.Load(int3(q,0))*w; weight+=w;
+    }
+    // Gracefully fade out if no reliable representative exists for a thin surface.
+    return lerp(1.0f,sum/max(weight,1e-6f),smoothstep(0.0f,0.05f,weight));
 }

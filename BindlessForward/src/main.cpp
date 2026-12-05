@@ -46,6 +46,9 @@ std::string g_status;                 // last error shown in the UI
 size_t      g_triangles = 0, g_draws = 0;
 DirectionalLightSettings g_directionalLight{};
 ShadowSettings g_shadows{};
+SolidAngleSettings g_solidAngle{};
+bool g_acesEnabled = true;
+float g_exposureEV = 0.0f;
 
 float g_frameMs[120] = {};
 int   g_frameOffset  = 0;
@@ -148,12 +151,24 @@ void DrawUI()
         ImGui::Text("Scene: %s", g_sceneName.c_str());
         ImGui::Text("%zu triangles, %zu draws", g_triangles, g_draws);
 
+        ImGui::Checkbox("Glass-style alpha reflections", &g_directionalLight.glassReflections);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Approximate glass for all BLEND materials; disable for standard glTF alpha.");
+
         if (ImGui::CollapsingHeader("Directional Light", ImGuiTreeNodeFlags_DefaultOpen)) {
             ImGui::SliderFloat("Azimuth", &g_directionalLight.azimuthDegrees, -180.0f, 180.0f, "%.1f deg");
             ImGui::SliderFloat("Elevation", &g_directionalLight.elevationDegrees, -90.0f, 90.0f, "%.1f deg");
             ImGui::SliderFloat("Intensity", &g_directionalLight.intensity, 0.0f, 20.0f, "%.2f");
             ImGui::ColorEdit3("Color (linear)", &g_directionalLight.color.x);
             if (ImGui::Button("Reset light")) g_directionalLight = DirectionalLightSettings{};
+            if (ImGui::TreeNode("Atmosphere")) {
+                ImGui::Checkbox("Enable atmosphere", &g_directionalLight.atmosphereEnabled);
+                ImGui::SliderFloat("Sky intensity", &g_directionalLight.skyIntensity, 0.0f, 4.0f);
+                ImGui::SliderFloat("Sky diffuse", &g_directionalLight.skyDiffuse, 0.0f, 2.0f);
+                ImGui::SliderFloat("Sky reflections", &g_directionalLight.skyReflections, 0.0f, 2.0f);
+                ImGui::SliderFloat("Sun glow", &g_directionalLight.sunGlow, 0.0f, 2.0f);
+                ImGui::TreePop();
+            }
             if (ImGui::TreeNodeEx("Shadows", ImGuiTreeNodeFlags_DefaultOpen)) {
                 ImGui::Checkbox("Cast shadows", &g_shadows.enabled);
                 const int resolutions[] = { 512, 1024, 2048, 4096 };
@@ -176,8 +191,39 @@ void DrawUI()
                 float mib = float(g_shadows.resolution) * float(g_shadows.resolution) * float(g_shadows.cascadeCount) * 4.0f / (1024.0f * 1024.0f);
                 ImGui::Text("Depth data: %.1f MiB (before overhead)", mib);
                 if (ImGui::Button("Reset shadows")) g_shadows = ShadowSettings{};
+                ImGui::Separator();
+                ImGui::Checkbox("Cache static cascades", &g_shadows.cacheEnabled);
+                if (g_shadows.cacheEnabled) {
+                    ImGui::SliderFloat("Cache padding", &g_shadows.cachePadding, 0.0f, 0.5f, "%.2f");
+                    ImGui::SliderInt("Max cache age (frames)", &g_shadows.cacheMaxAge, 0, 600);
+                    ImGui::TextDisabled("0 = refresh only on invalidation or coverage miss");
+                }
+                if (ImGui::Button("Refresh shadow cache")) g_renderer.InvalidateShadowCache();
+                ImGui::Text("Last frame: %u updated / %u reused", g_renderer.GetShadowUpdates(), g_renderer.GetShadowReuses());
+                ImGui::Text("Shadow triangles submitted: %.3f M", double(g_renderer.GetShadowTriangles()) / 1000000.0);
                 ImGui::TreePop();
             }
+        }
+
+        if (ImGui::CollapsingHeader("Solid Angle AO", ImGuiTreeNodeFlags_DefaultOpen)) {
+            ImGui::Checkbox("Enable AO", &g_solidAngle.enabled);
+            ImGui::Combo("Sample quality", &g_solidAngle.quality, "Low (8)\0Medium (16)\0High (48)\0");
+            ImGui::SliderFloat("AO radius", &g_solidAngle.radius, 0.05f, 5.0f, "%.2f");
+            ImGui::Checkbox("Increase radius with distance", &g_solidAngle.distanceScale);
+            ImGui::SliderFloat("AO power", &g_solidAngle.power, 0.1f, 4.0f, "%.2f");
+            ImGui::SliderFloat("AO strength", &g_solidAngle.strength, 0.0f, 1.0f, "%.2f");
+            ImGui::SliderFloat("AO fade distance", &g_solidAngle.fadeDistance, 1.0f, 200.0f, "%.1f");
+            ImGui::SliderInt("Filter radius", &g_solidAngle.filterRadius, 0, 5);
+            ImGui::Combo("AO diagnostic", &g_solidAngle.debugMode, "Off\0Filtered AO\0Raw AO\0Linear depth\0View normals\0");
+            if (ImGui::Button("Reset AO")) g_solidAngle = SolidAngleSettings{};
+            ImGui::TextDisabled("Half resolution / full-resolution depth / solid angle");
+        }
+
+        if (ImGui::CollapsingHeader("Tonemapping", ImGuiTreeNodeFlags_DefaultOpen)) {
+            ImGui::Checkbox("ACES Filmic", &g_acesEnabled);
+            ImGui::SliderFloat("Exposure (EV)", &g_exposureEV, -6.0f, 6.0f, "%.2f");
+            ImGui::TextDisabled("HDR: %s", g_renderer.UsesPackedHDR() ? "R11G11B10_FLOAT" : "RGBA16_FLOAT fallback");
+            if (ImGui::Button("Reset tonemapping")) { g_acesEnabled = true; g_exposureEV = 0.0f; }
         }
 
         if (!g_status.empty()) {
@@ -324,6 +370,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow)
                 DrawUI();
                 g_renderer.SetDirectionalLight(g_directionalLight);
                 g_renderer.SetShadows(g_shadows);
+                g_renderer.SetSolidAngle(g_solidAngle);
+                g_renderer.SetACES(g_acesEnabled, g_exposureEV);
                 const XMVECTOR eye = XMLoadFloat3(&g_cam.pos);
                 g_renderer.Render(XMMatrixLookToLH(eye, g_cam.Forward(), XMVectorSet(0, 1, 0, 0)), g_cam.pos);
             } else {

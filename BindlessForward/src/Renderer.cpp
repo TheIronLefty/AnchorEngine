@@ -13,10 +13,12 @@ using namespace DirectX;
 
 namespace
 {
+float ClampFloat(float v, float lo, float hi) { return std::max(lo, std::min(v, hi)); }
+
 struct FrameConstants // matches cbuffer Frame in Forward.hlsl
 {
     XMFLOAT4X4 viewProj;
-    XMFLOAT3   camPos;     float pad0;
+    XMFLOAT3   camPos;     float glassReflections;
     XMFLOAT3   lightDir;   float lightIntensity;
     XMFLOAT3   lightColor; float ambient;
     XMFLOAT4X4 shadowMatrices[Renderer::kMaxCascades];
@@ -25,6 +27,9 @@ struct FrameConstants // matches cbuffer Frame in Forward.hlsl
     XMFLOAT4   shadowParams; // inv resolution, depth bias, slope bias, strength
     uint32_t   shadowCascadeCount, shadowFilterMode;
     float      shadowBlend, shadowFade;
+    XMFLOAT4 skyZenith, skyHorizon, skyGround, skySun; // RGB linear, sun.w = disk intensity
+    XMFLOAT4 skyParams; // enabled, diffuse, reflections, glow
+    XMFLOAT4 skyRight, skyUp, skyForward; // world-space frustum ray basis
 };
 
 struct GpuMaterial // matches struct Material in Forward.hlsl (80 bytes)
@@ -47,7 +52,7 @@ float LinearToSrgb(float value)
     return value <= 0.0031308f ? value * 12.92f : 1.055f * std::pow(value, 1.0f / 2.4f) - 0.055f;
 }
 static_assert(sizeof(Vertex) == 20, "Vertex layout");
-static_assert(sizeof(FrameConstants) == 432, "Frame CB layout must match HLSL");
+static_assert(sizeof(FrameConstants) == 560, "Frame CB layout must match HLSL");
 constexpr UINT kCbSize = (sizeof(FrameConstants) + 255u) & ~255u;
 constexpr float kCameraNear = 0.1f, kCameraFar = 300.0f;
 constexpr float kCameraFov = XM_PIDIV4;
@@ -115,9 +120,13 @@ void Renderer::SetDirectionalLight(const DirectionalLightSettings& settings)
         return std::isfinite(value) ? value : fallback;
     };
 
+    const float oldAzimuth = directionalLight_.azimuthDegrees;
+    const float oldElevation = directionalLight_.elevationDegrees;
     directionalLight_.azimuthDegrees = finiteOr(settings.azimuthDegrees, 127.9f);
     directionalLight_.elevationDegrees = std::max(-90.0f, std::min(90.0f,
         finiteOr(settings.elevationDegrees, 60.3f)));
+    if (oldAzimuth != directionalLight_.azimuthDegrees || oldElevation != directionalLight_.elevationDegrees)
+        InvalidateShadowCache();
     directionalLight_.intensity = std::max(0.0f, std::min(10000.0f,
         finiteOr(settings.intensity, 1.0f)));
     directionalLight_.color = {
@@ -125,10 +134,16 @@ void Renderer::SetDirectionalLight(const DirectionalLightSettings& settings)
         std::max(0.0f, std::min(1.0f, finiteOr(settings.color.y, 0.96f))),
         std::max(0.0f, std::min(1.0f, finiteOr(settings.color.z, 0.88f)))
     };
+    directionalLight_.atmosphereEnabled = settings.atmosphereEnabled;
+    directionalLight_.skyIntensity = ClampFloat(finiteOr(settings.skyIntensity, 1.0f), 0.0f, 4.0f);
+    directionalLight_.skyDiffuse = ClampFloat(finiteOr(settings.skyDiffuse, 0.35f), 0.0f, 2.0f);
+    directionalLight_.skyReflections = ClampFloat(finiteOr(settings.skyReflections, 0.65f), 0.0f, 2.0f);
+    directionalLight_.sunGlow = ClampFloat(finiteOr(settings.sunGlow, 0.35f), 0.0f, 2.0f);
 }
 
 void Renderer::SetShadows(const ShadowSettings& settings)
 {
+    const ShadowSettings old = shadowSettings_;
     shadowSettings_ = settings;
     auto clamp = [](float x, float fallback, float lo, float hi) {
         return std::max(lo, std::min(hi, std::isfinite(x) ? x : fallback));
@@ -144,6 +159,18 @@ void Renderer::SetShadows(const ShadowSettings& settings)
     sh.depthBias = clamp(sh.depthBias, 0.6f, 0.0f, 20.0f);
     sh.slopeBias = clamp(sh.slopeBias, 1.5f, 0.0f, 20.0f);
     sh.strength = clamp(sh.strength, 1.0f, 0.0f, 1.0f);
+    sh.cachePadding = clamp(sh.cachePadding, 0.15f, 0.0f, 0.5f);
+    sh.cacheMaxAge = std::max(0, std::min(600, sh.cacheMaxAge));
+    if (old.resolution != sh.resolution || old.cascadeCount != sh.cascadeCount ||
+        old.distance != sh.distance || old.splitLambda != sh.splitLambda ||
+        old.cascadeBlend != sh.cascadeBlend || old.cacheEnabled != sh.cacheEnabled ||
+        old.cachePadding != sh.cachePadding)
+        InvalidateShadowCache();
+}
+
+void Renderer::InvalidateShadowCache()
+{
+    for (auto& c : shadowCache_) c.valid = false;
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -190,6 +217,18 @@ void Renderer::Init(HWND hwnd, UINT w, UINT h)
     if (opts.ResourceBindingTier < D3D12_RESOURCE_BINDING_TIER_2)
         throw std::runtime_error("GPU does not support Resource Binding Tier 2 (needed for bindless).");
 
+    // Check render-target blending and typed shader loads; retain a portable HDR fallback.
+    const auto hdrSupported = [&](DXGI_FORMAT format) {
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT support = {};
+        support.Format = format;
+        const UINT required = D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_RENDER_TARGET |
+                              D3D12_FORMAT_SUPPORT1_BLENDABLE | D3D12_FORMAT_SUPPORT1_SHADER_LOAD;
+        return SUCCEEDED(dev_->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) &&
+               (support.Support1 & required) == required;
+    };
+    hdrFormat_ = hdrSupported(DXGI_FORMAT_R11G11B10_FLOAT) ? DXGI_FORMAT_R11G11B10_FLOAT : DXGI_FORMAT_R16G16B16A16_FLOAT;
+    if (!hdrSupported(hdrFormat_)) throw std::runtime_error("No blendable HDR render target format available.");
+
     D3D12_COMMAND_QUEUE_DESC qd = {};
     qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     CHECK(dev_->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue_)));
@@ -215,9 +254,9 @@ void Renderer::Init(HWND hwnd, UINT w, UINT h)
         hd.Flags          = shaderVisible ? D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE : D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
         CHECK(dev_->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&out)));
     };
-    makeHeap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, kFrames * 2, false, rtvHeap_); // [0,kFrames): sRGB views (scene), [kFrames,2*kFrames): UNORM views (UI)
+    makeHeap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, kFrames * 2 + 4, false, rtvHeap_); // sRGB resolve, UNORM UI, then HDR scene
     makeHeap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1 + kMaxCascades, false, dsvHeap_);
-    makeHeap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kShadowSlot + 1, true, srvHeap_);
+    makeHeap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kAOFilteredSlot + 1, true, srvHeap_);
     dsvInc_ = dev_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
     rtvInc_ = dev_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
     srvInc_ = dev_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -270,6 +309,7 @@ void Renderer::EnsureShadowMaps()
     // Descriptor replacement must not race any previously submitted frames.
     if (shadowMap_) WaitIdle();
     shadowMap_.Reset();
+    InvalidateShadowCache();
     D3D12_RESOURCE_DESC desc = Tex2DDesc(DXGI_FORMAT_R32_TYPELESS, resolution, resolution, 1,
         D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
     desc.DepthOrArraySize = static_cast<UINT16>(count);
@@ -321,13 +361,53 @@ void Renderer::CreateSizeDependent()
         rtv.ptr += rtvInc_;
     }
 
-    D3D12_RESOURCE_DESC dd = Tex2DDesc(DXGI_FORMAT_D32_FLOAT, width_, height_, 1, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+    // Shared HDR target is safe across frames: all accesses are ordered on the direct queue.
+    D3D12_RESOURCE_DESC hd = Tex2DDesc(hdrFormat_, width_, height_, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    D3D12_CLEAR_VALUE hc = {};
+    hc.Format = hdrFormat_;
+    hc.Color[0] = 0.04f; hc.Color[1] = 0.06f; hc.Color[2] = 0.09f; hc.Color[3] = 1.0f;
+    auto hdrHeap = HeapProps(D3D12_HEAP_TYPE_DEFAULT);
+    CHECK(dev_->CreateCommittedResource(&hdrHeap, D3D12_HEAP_FLAG_NONE, &hd,
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &hc, IID_PPV_ARGS(&hdrScene_)));
+    dev_->CreateRenderTargetView(hdrScene_.Get(), nullptr, rtv);
+    D3D12_SHADER_RESOURCE_VIEW_DESC hs = {};
+    hs.Format = hd.Format;
+    hs.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    hs.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    hs.Texture2D.MipLevels = 1;
+    dev_->CreateShaderResourceView(hdrScene_.Get(), &hs, SrvCpu(kHdrSlot));
+
+
+    D3D12_RESOURCE_DESC dd = Tex2DDesc(DXGI_FORMAT_R32_TYPELESS, width_, height_, 1, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
     D3D12_CLEAR_VALUE cv = {};
     cv.Format             = DXGI_FORMAT_D32_FLOAT;
     cv.DepthStencil.Depth = 1.0f;
     D3D12_HEAP_PROPERTIES hp = HeapProps(D3D12_HEAP_TYPE_DEFAULT);
     CHECK(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &dd, D3D12_RESOURCE_STATE_DEPTH_WRITE, &cv, IID_PPV_ARGS(&depth_)));
-    dev_->CreateDepthStencilView(depth_.Get(), nullptr, dsvHeap_->GetCPUDescriptorHandleForHeapStart());
+    D3D12_DEPTH_STENCIL_VIEW_DESC depthView = {};
+    depthView.Format = DXGI_FORMAT_D32_FLOAT;
+    depthView.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+    dev_->CreateDepthStencilView(depth_.Get(), &depthView, dsvHeap_->GetCPUDescriptorHandleForHeapStart());
+    D3D12_SHADER_RESOURCE_VIEW_DESC ds = hs;
+    ds.Format = DXGI_FORMAT_R32_FLOAT;
+    dev_->CreateShaderResourceView(depth_.Get(), &ds, SrvCpu(kDepthSlot));
+
+    // Full-resolution depth atlas, padded half-resolution raw AO atlas, half-resolution filter.
+    for (UINT i = 0; i < 3; ++i) {
+        auto& target = i == 0 ? aoLinear_ : (i == 1 ? aoRaw_ : aoFiltered_);
+        DXGI_FORMAT fmt = i == 0 ? DXGI_FORMAT_R32_FLOAT : DXGI_FORMAT_R8_UNORM;
+        const UINT hw = (width_ + 1) / 2, hh = (height_ + 1) / 2;
+        const UINT tw = i == 0 ? ((width_ + 3) & ~3u) : (i == 1 ? ((hw + 3) & ~3u) : hw);
+        const UINT th = i == 0 ? ((height_ + 3) & ~3u) : (i == 1 ? ((hh + 3) & ~3u) : hh);
+        auto ad = Tex2DDesc(fmt, tw, th, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        D3D12_SHADER_RESOURCE_VIEW_DESC as = hs;
+        as.Format = fmt;
+        CHECK(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &ad,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&target)));
+        rtv.ptr += rtvInc_;
+        dev_->CreateRenderTargetView(target.Get(), nullptr, rtv);
+        dev_->CreateShaderResourceView(target.Get(), &as, SrvCpu(kAOLinearSlot + i));
+    }
 }
 
 void Renderer::Resize(UINT w, UINT h)
@@ -336,9 +416,14 @@ void Renderer::Resize(UINT w, UINT h)
     WaitIdle();
     for (auto& b : backBuffers_) b.Reset();
     depth_.Reset();
+    hdrScene_.Reset();
+    aoLinear_.Reset();
+    aoRaw_.Reset();
+    aoFiltered_.Reset();
     CHECK(swap_->ResizeBuffers(kFrames, w, h, DXGI_FORMAT_UNKNOWN, tearing_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0));
     width_  = w;
     height_ = h;
+    InvalidateShadowCache();
     CreateSizeDependent();
 }
 
@@ -457,17 +542,28 @@ void Renderer::CreatePipeline()
     d.InputLayout            = { nullptr, 0 }; // no IA - vertices are pulled in the shader
     d.PrimitiveTopologyType  = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
     d.NumRenderTargets       = 1;
-    d.RTVFormats[0]          = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    d.RTVFormats[0]          = hdrFormat_;
     d.DSVFormat              = DXGI_FORMAT_D32_FLOAT;
     d.SampleDesc.Count       = 1;
     CHECK(dev_->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pso_)));
+
+    // Sky is rendered after opaque geometry, only at untouched far-depth pixels.
+    auto skyVS = CompileShader(path, "VSSky", "vs_5_1");
+    auto skyPS = CompileShader(path, "PSSky", "ps_5_1");
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC sky = d;
+    sky.VS = { skyVS->GetBufferPointer(), skyVS->GetBufferSize() };
+    sky.PS = { skyPS->GetBufferPointer(), skyPS->GetBufferSize() };
+    sky.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    sky.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+    sky.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_EQUAL;
+    CHECK(dev_->CreateGraphicsPipelineState(&sky, IID_PPV_ARGS(&psoSky_)));
 
     // glTF alphaMode=BLEND: conventional source-over blending. Keep depth
     // testing enabled, but do not write transparent surfaces into the depth buffer.
     D3D12_GRAPHICS_PIPELINE_STATE_DESC blend = d;
     D3D12_RENDER_TARGET_BLEND_DESC& blendRT = blend.BlendState.RenderTarget[0];
     blendRT.BlendEnable           = TRUE;
-    blendRT.SrcBlend              = D3D12_BLEND_SRC_ALPHA;
+    blendRT.SrcBlend              = D3D12_BLEND_ONE; // PSMain outputs premultiplied RGB
     blendRT.DestBlend             = D3D12_BLEND_INV_SRC_ALPHA;
     blendRT.BlendOp               = D3D12_BLEND_OP_ADD;
     blendRT.SrcBlendAlpha         = D3D12_BLEND_ONE;
@@ -491,6 +587,79 @@ void Renderer::CreatePipeline()
     shadow.VS = { shadowVS->GetBufferPointer(), shadowVS->GetBufferSize() };
     shadow.PS = { shadowPS->GetBufferPointer(), shadowPS->GetBufferSize() };
     CHECK(dev_->CreateGraphicsPipelineState(&shadow, IID_PPV_ARGS(&psoShadowMask_)));
+
+    D3D12_DESCRIPTOR_RANGE hdrRange = {};
+    hdrRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    hdrRange.NumDescriptors = 1;
+    hdrRange.BaseShaderRegister = 0;
+    hdrRange.RegisterSpace = 4;
+    D3D12_ROOT_PARAMETER postParams[2] = {};
+    postParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    postParams[0].DescriptorTable = {1, &hdrRange};
+    postParams[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    postParams[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    postParams[1].Constants = {2, 0, 2}; // b2, space0, two DWORDs
+    postParams[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    D3D12_ROOT_SIGNATURE_DESC postRoot = {};
+    postRoot.NumParameters = 2;
+    postRoot.pParameters = postParams;
+    ComPtr<ID3DBlob> postBlob, postError;
+    CHECK(D3D12SerializeRootSignature(&postRoot, D3D_ROOT_SIGNATURE_VERSION_1, &postBlob, &postError));
+    CHECK(dev_->CreateRootSignature(0, postBlob->GetBufferPointer(), postBlob->GetBufferSize(), IID_PPV_ARGS(&tonemapRoot_)));
+    auto postVS = CompileShader(path, "VSTonemap", "vs_5_1");
+    auto postPS = CompileShader(path, "PSTonemap", "ps_5_1");
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC post = d;
+    post.pRootSignature = tonemapRoot_.Get();
+    post.VS = {postVS->GetBufferPointer(), postVS->GetBufferSize()};
+    post.PS = {postPS->GetBufferPointer(), postPS->GetBufferSize()};
+    post.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    post.DSVFormat = DXGI_FORMAT_UNKNOWN;
+    post.DepthStencilState.DepthEnable = FALSE;
+    post.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+    post.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    CHECK(dev_->CreateGraphicsPipelineState(&post, IID_PPV_ARGS(&tonemapPSO_)));
+
+    // AO root: independent tables so an active RTV is never bound as a sampled texture.
+    D3D12_DESCRIPTOR_RANGE aoRanges[4] = {};
+    D3D12_ROOT_PARAMETER aoParams[5] = {};
+    for (UINT i = 0; i < 4; ++i) {
+        aoRanges[i].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        aoRanges[i].NumDescriptors = 1;
+        aoRanges[i].BaseShaderRegister = i;
+        aoRanges[i].RegisterSpace = 5;
+        aoParams[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        aoParams[i].DescriptorTable = {1, &aoRanges[i]};
+        aoParams[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    }
+    aoParams[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    aoParams[4].Constants = {3, 0, 16}; // b3, space0, four float4s
+    aoParams[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    D3D12_ROOT_SIGNATURE_DESC aoRootDesc = {};
+    aoRootDesc.NumParameters = 5;
+    aoRootDesc.pParameters = aoParams;
+    ComPtr<ID3DBlob> aoBlob, aoError;
+    CHECK(D3D12SerializeRootSignature(&aoRootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &aoBlob, &aoError));
+    CHECK(dev_->CreateRootSignature(0, aoBlob->GetBufferPointer(), aoBlob->GetBufferSize(), IID_PPV_ARGS(&aoRoot_)));
+    auto makeAO = [&](const char* entry, DXGI_FORMAT format, bool multiply, ComPtr<ID3D12PipelineState>& pso) {
+        auto shader = CompileShader(path, entry, "ps_5_1");
+        auto p = post;
+        p.pRootSignature = aoRoot_.Get();
+        p.PS = {shader->GetBufferPointer(), shader->GetBufferSize()};
+        p.RTVFormats[0] = format;
+        if (multiply) {
+            auto& b = p.BlendState.RenderTarget[0];
+            b.BlendEnable = TRUE;
+            b.SrcBlend = D3D12_BLEND_DEST_COLOR;
+            b.DestBlend = D3D12_BLEND_ZERO;
+        }
+        CHECK(dev_->CreateGraphicsPipelineState(&p, IID_PPV_ARGS(&pso)));
+    };
+    makeAO("PSSolidDepth", DXGI_FORMAT_R32_FLOAT, false, aoDepthPSO_);
+    makeAO("PSSolidAngle", DXGI_FORMAT_R8_UNORM, false, aoPSO_);
+    makeAO("PSSolidHorizontal", DXGI_FORMAT_R8_UNORM, false, aoFilterPSO_);
+    makeAO("PSSolidVertical", DXGI_FORMAT_R8_UNORM, false, aoVerticalPSO_);
+    makeAO("PSSolidComposite", hdrFormat_, true, aoCompositePSO_);
+    makeAO("PSSolidComposite", hdrFormat_, false, aoDebugPSO_);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -624,6 +793,7 @@ UINT Renderer::CreateTexture(const TextureData& t, Uploads& uploads)
 void Renderer::LoadModel(const ModelData& m)
 {
     WaitIdle();
+    InvalidateShadowCache();
 
     // Drop the previous scene (GPU is idle, so releasing is safe) and reset all bindless slots.
     resources_.clear();
@@ -857,10 +1027,40 @@ void Renderer::Render(FXMMATRIX view, const XMFLOAT3& camPos)
     fc.lightIntensity = directionalLight_.intensity;
     fc.lightColor = directionalLight_.color;
     fc.ambient    = 0.18f;
+    fc.glassReflections = directionalLight_.glassReflections ? 1.0f : 0.0f;
+    // Cheap artistic atmosphere: evaluate day/twilight palette once per frame.
+    const auto& at = directionalLight_;
+    const float sunY = -fc.lightDir.y;
+    const float day = ClampFloat((sunY + 0.08f) / 0.35f, 0.0f, 1.0f);
+    const float twilight = ClampFloat(1.0f - std::abs(sunY) / 0.22f, 0.0f, 1.0f);
+    const float energy = at.skyIntensity * ClampFloat(fc.lightIntensity, 0.0f, 2.0f);
+    auto palette = [&](XMFLOAT3 night, XMFLOAT3 daylight, XMFLOAT3 dusk) {
+        XMFLOAT4 result{};
+        XMStoreFloat4(&result, XMVectorScale(XMVectorAdd(
+            XMVectorLerp(XMLoadFloat3(&night), XMLoadFloat3(&daylight), day),
+            XMVectorScale(XMLoadFloat3(&dusk), twilight)), energy));
+        return result;
+    };
+    fc.skyZenith = palette({0.004f,0.008f,0.025f}, {0.09f,0.24f,0.52f}, {0.035f,0.012f,0.025f});
+    fc.skyHorizon = palette({0.012f,0.018f,0.035f}, {0.48f,0.61f,0.76f}, {0.42f,0.12f,0.025f});
+    fc.skyGround = palette({0.005f,0.006f,0.008f}, {0.10f,0.095f,0.085f}, {0.025f,0.012f,0.006f});
+    const float sunVisibility = ClampFloat((sunY + 0.035f) / 0.07f, 0.0f, 1.0f);
+    fc.skySun = {fc.lightColor.x * energy * sunVisibility, fc.lightColor.y * energy * sunVisibility,
+                 fc.lightColor.z * energy * sunVisibility, 4.0f};
+    fc.skyParams = {at.atmosphereEnabled ? 1.0f : 0.0f, at.skyDiffuse, at.skyReflections, at.sunGlow};
+    const XMMATRIX invView = XMMatrixInverse(nullptr, view);
+    const float tanHalfFov = tanf(kCameraFov * 0.5f);
+    XMStoreFloat4(&fc.skyRight, XMVectorScale(invView.r[0], tanHalfFov * aspect));
+    XMStoreFloat4(&fc.skyUp, XMVectorScale(invView.r[1], tanHalfFov));
+    XMStoreFloat4(&fc.skyForward, invView.r[2]);
     const auto& sh = shadowSettings_;
     const bool renderShadows = sh.enabled && sh.strength > 0.0f && fc.lightIntensity > 0.0f;
     std::vector<ShadowBounds> casterBounds;
     CascadeBounds cascadeBounds[kMaxCascades] = {};
+    bool updateCascade[kMaxCascades] = {};
+    ++shadowFrame_;
+    shadowUpdates_ = shadowReuses_ = 0;
+    shadowTriangles_ = 0;
     if (renderShadows) {
         EnsureShadowMaps();
         fc.shadowCascadeCount = shadowCascadeCount_;
@@ -874,13 +1074,19 @@ void Renderer::Render(FXMMATRIX view, const XMFLOAT3& camPos)
         const XMVECTOR up = fabsf(XMVectorGetY(light)) > 0.98f ? XMVectorSet(0,0,1,0) : XMVectorSet(0,1,0,0);
         const XMMATRIX lightView = XMMatrixLookToLH(XMVectorZero(), light, up);
         const XMMATRIX invView = XMMatrixInverse(nullptr, view);
-        casterBounds.reserve(draws_.size());
-        for (const Draw& d : draws_) {
-            ShadowBounds b;
-            XMStoreFloat3(&b.center, XMVector3TransformCoord(XMLoadFloat3(&d.sortCenter), lightView));
-            b.extent = TransformExtents(d.boundsExtent, lightView);
-            casterBounds.push_back(b);
-        }
+        // A cache hit needs no per-draw CPU culling work. Build bounds only on the first miss.
+        bool casterBoundsReady = false;
+        auto prepareCasterBounds = [&]() {
+            if (casterBoundsReady) return;
+            casterBoundsReady = true;
+            casterBounds.reserve(draws_.size());
+            for (const Draw& d : draws_) {
+                ShadowBounds b;
+                XMStoreFloat3(&b.center, XMVector3TransformCoord(XMLoadFloat3(&d.sortCenter), lightView));
+                b.extent = TransformExtents(d.boundsExtent, lightView);
+                casterBounds.push_back(b);
+            }
+        };
         float splits[kMaxCascades] = {};
         float depthPerTexel[kMaxCascades] = {};
         const float tanHalf = tanf(kCameraFov * 0.5f);
@@ -898,14 +1104,36 @@ void Renderer::Render(FXMMATRIX view, const XMFLOAT3& camPos)
             const float halfZ = (farZ - nearZ) * 0.5f;
             const float halfY = farZ * tanHalf;
             const float halfX = halfY * aspect;
-            float radius = sqrtf(halfZ*halfZ + halfX*halfX + halfY*halfY);
-            // Guard against PCF border sampling and the sub-texel snap displacement.
-            radius *= float(shadowResolution_) / float(shadowResolution_ - 8);
-            radius = ceilf(radius * 16.0f) / 16.0f;
-            const float texel = 2.0f * radius / float(shadowResolution_);
+            // Conservative receiver sphere encloses the full slice, including blend overlap.
+            const float receiverRadius = sqrtf(halfZ*halfZ + halfX*halfX + halfY*halfY);
             const XMVECTOR centerWorld = XMVector3TransformCoord(XMVectorSet(0,0,mid,1), invView);
             XMFLOAT3 center;
             XMStoreFloat3(&center, XMVector3TransformCoord(centerWorld, lightView));
+            CachedCascade& cached = shadowCache_[c];
+            const float cachedTexel = 2.0f * cached.radius / float(shadowResolution_);
+            // Four texels reserve the 6x6 PCF footprint and numerical safety.
+            const float usable = cached.radius - 4.0f * cachedTexel;
+            const bool covered = cached.valid &&
+                fabsf(center.x - cached.x) + receiverRadius <= usable &&
+                fabsf(center.y - cached.y) + receiverRadius <= usable &&
+                center.z - receiverRadius >= cached.minZ && center.z + receiverRadius <= cached.maxZ;
+            const bool expired = sh.cacheMaxAge > 0 &&
+                shadowFrame_ - cached.lastUpdate >= static_cast<UINT64>(sh.cacheMaxAge);
+            if (sh.cacheEnabled && covered && !expired) {
+                // Depth, projection and receiver bias scale must all refer to the SAME render.
+                fc.shadowMatrices[c] = cached.matrix;
+                depthPerTexel[c] = cached.depthPerTexel;
+                ++shadowReuses_;
+                continue;
+            }
+            updateCascade[c] = true;
+            ++shadowUpdates_;
+            prepareCasterBounds();
+            float radius = receiverRadius * (1.0f + (sh.cacheEnabled ? sh.cachePadding : 0.0f));
+            // Reserve four PCF texels plus half a texel for center snapping.
+            radius *= float(shadowResolution_) / float(shadowResolution_ - 10);
+            radius = ceilf(radius * 16.0f) / 16.0f;
+            const float texel = 2.0f * radius / float(shadowResolution_);
             CascadeBounds& b = cascadeBounds[c];
             b.x = roundf(center.x / texel) * texel;
             b.y = roundf(center.y / texel) * texel;
@@ -927,6 +1155,12 @@ void Renderer::Render(FXMMATRIX view, const XMFLOAT3& camPos)
             const XMMATRIX shadowProj = XMMatrixOrthographicLH(2.0f*radius, 2.0f*radius, 0.0f, span);
             XMStoreFloat4x4(&fc.shadowMatrices[c], shadowView * shadowProj);
             depthPerTexel[c] = texel / span;
+            cached.valid = true;
+            cached.matrix = fc.shadowMatrices[c];
+            cached.x = b.x; cached.y = b.y; cached.radius = b.radius;
+            cached.minZ = b.minZ; cached.maxZ = b.maxZ;
+            cached.depthPerTexel = depthPerTexel[c];
+            cached.lastUpdate = shadowFrame_;
         }
         fc.shadowSplits = { splits[0], splits[1], splits[2], splits[3] };
         fc.shadowDepthPerTexel = { depthPerTexel[0], depthPerTexel[1], depthPerTexel[2], depthPerTexel[3] };
@@ -955,7 +1189,7 @@ void Renderer::Render(FXMMATRIX view, const XMFLOAT3& camPos)
         cmd_->DrawIndexedInstanced(d.indexCount, 1, 0, 0, 0);
     };
     cmd_->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    if (renderShadows) {
+    if (shadowUpdates_ != 0) {
         auto toDepth = Transition(shadowMap_.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE);
         cmd_->ResourceBarrier(1, &toDepth);
         cmd_->SetGraphicsRootSignature(shadowRootSig_.Get());
@@ -965,6 +1199,7 @@ void Renderer::Render(FXMMATRIX view, const XMFLOAT3& camPos)
         cmd_->RSSetViewports(1, &shadowVP);
         cmd_->RSSetScissorRects(1, &shadowSC);
         for (UINT c = 0; c < shadowCascadeCount_; ++c) {
+            if (!updateCascade[c]) continue; // never clear a cached slice
             auto dsv = ShadowDsv(c);
             cmd_->OMSetRenderTargets(0, nullptr, FALSE, &dsv);
             cmd_->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
@@ -978,6 +1213,7 @@ void Renderer::Render(FXMMATRIX view, const XMFLOAT3& camPos)
                     if (d.transparent || d.masked != (mask != 0) || !OverlapsXY(cb, b) ||
                         cb.center.z - cb.extent.z > b.maxZ || cb.center.z + cb.extent.z < b.minZ) continue;
                     drawOne(d, c);
+                    shadowTriangles_ += d.indexCount / 3u;
                 }
             }
         }
@@ -997,11 +1233,11 @@ void Renderer::Render(FXMMATRIX view, const XMFLOAT3& camPos)
     cmd_->RSSetViewports(1, &vp);
     cmd_->RSSetScissorRects(1, &sc);
 
-    D3D12_RESOURCE_BARRIER toRT = Transition(backBuffers_[bb].Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    D3D12_RESOURCE_BARRIER toRT = Transition(hdrScene_.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
     cmd_->ResourceBarrier(1, &toRT);
 
     D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtvHeap_->GetCPUDescriptorHandleForHeapStart();
-    rtv.ptr += SIZE_T(bb) * rtvInc_;
+    rtv.ptr += SIZE_T(kFrames * 2) * rtvInc_;
     D3D12_CPU_DESCRIPTOR_HANDLE dsv = dsvHeap_->GetCPUDescriptorHandleForHeapStart();
     cmd_->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
     const float clear[4] = { 0.04f, 0.06f, 0.09f, 1.0f };
@@ -1011,6 +1247,91 @@ void Renderer::Render(FXMMATRIX view, const XMFLOAT3& camPos)
     // OPAQUE and MASK first: normal depth writes preserve early-Z and MASK uses clip().
     for (const Draw& d : draws_) {
         if (!d.transparent) drawOne(d, 0);
+    }
+
+    // Solid-angle visibility from opaque depth, before sky and glass.
+    if (solidAngle_.enabled) {
+        cmd_->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
+        auto barrier = Transition(depth_.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        cmd_->ResourceBarrier(1, &barrier);
+        cmd_->SetGraphicsRootSignature(aoRoot_.Get());
+        const UINT aw = (width_ + 3) & ~3u, ah = (height_ + 3) & ~3u;
+        const D3D12_VIEWPORT avp = {0, 0, float(aw), float(ah), 0, 1};
+        const D3D12_RECT asc = {0, 0, LONG(aw), LONG(ah)};
+        cmd_->RSSetViewports(1, &avp);
+        cmd_->RSSetScissorRects(1, &asc);
+        const float tanHalf = tanf(kCameraFov * 0.5f);
+        const float constants[16] = {
+            float(width_), float(height_), tanHalf * aspect, tanHalf,
+            kCameraNear, kCameraFar, ClampFloat(solidAngle_.radius, 0.05f, 10.0f), ClampFloat(solidAngle_.power, 0.1f, 4.0f),
+            ClampFloat(solidAngle_.strength, 0.0f, 1.0f), ClampFloat(solidAngle_.fadeDistance, 1.0f, kCameraFar),
+            float(std::max(0, std::min(2, solidAngle_.quality))), float(std::max(0, std::min(5, solidAngle_.filterRadius))),
+            float(solidAngle_.distanceScale), float(solidAngle_.debugMode), 0.0f, 0.0f
+        };
+        cmd_->SetGraphicsRoot32BitConstants(4, 16, constants, 0);
+        auto aoBind = [&](UINT root, UINT slot) {
+            auto gpu = srvHeap_->GetGPUDescriptorHandleForHeapStart();
+            gpu.ptr += UINT64(slot) * srvInc_;
+            cmd_->SetGraphicsRootDescriptorTable(root, gpu);
+        };
+        aoBind(0, kDepthSlot);
+        auto aoPass = [&](ID3D12Resource* target, UINT slot, ID3D12PipelineState* pso) {
+            auto b = Transition(target, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            cmd_->ResourceBarrier(1, &b);
+            auto ar = rtvHeap_->GetCPUDescriptorHandleForHeapStart();
+            ar.ptr += SIZE_T(kFrames * 2 + 1 + slot) * rtvInc_;
+            cmd_->OMSetRenderTargets(1, &ar, FALSE, nullptr);
+            cmd_->SetPipelineState(pso);
+            cmd_->DrawInstanced(3, 1, 0, 0);
+            cmd_->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
+            b = Transition(target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            cmd_->ResourceBarrier(1, &b);
+        };
+        aoPass(aoLinear_.Get(), 0, aoDepthPSO_.Get());
+        aoBind(1, kAOLinearSlot);
+        const UINT hw = (width_ + 1) / 2, hh = (height_ + 1) / 2;
+        const UINT paw = (hw + 3) & ~3u, pah = (hh + 3) & ~3u;
+        const D3D12_VIEWPORT pav = {0, 0, float(paw), float(pah), 0, 1};
+        const D3D12_RECT pas = {0, 0, LONG(paw), LONG(pah)};
+        const D3D12_VIEWPORT hav = {0, 0, float(hw), float(hh), 0, 1};
+        const D3D12_RECT has = {0, 0, LONG(hw), LONG(hh)};
+        cmd_->RSSetViewports(1, &pav);
+        cmd_->RSSetScissorRects(1, &pas);
+        aoPass(aoRaw_.Get(), 1, aoPSO_.Get());
+        aoBind(2, kAORawSlot);
+        aoBind(3, kAORawSlot);
+        // Keep the raw atlas intact for its diagnostic view; otherwise ping-pong.
+        if (solidAngle_.debugMode != 2) {
+            cmd_->RSSetViewports(1, &hav);
+            cmd_->RSSetScissorRects(1, &has);
+            aoPass(aoFiltered_.Get(), 2, aoFilterPSO_.Get());
+            // Neither SRV table may point at the active raw RTV during the vertical pass.
+            aoBind(2, kAOFilteredSlot);
+            aoBind(3, kAOFilteredSlot);
+            aoPass(aoRaw_.Get(), 1, aoVerticalPSO_.Get());
+            // Raw storage now contains filtered AO in ordinary screen order.
+            aoBind(2, kAORawSlot);
+            aoBind(3, kAORawSlot);
+        }
+        cmd_->RSSetViewports(1, &vp);
+        cmd_->RSSetScissorRects(1, &sc);
+        cmd_->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+        cmd_->SetPipelineState((solidAngle_.debugMode != 0) ? aoDebugPSO_.Get() : aoCompositePSO_.Get());
+        cmd_->DrawInstanced(3, 1, 0, 0);
+        cmd_->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
+        barrier = Transition(depth_.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        cmd_->ResourceBarrier(1, &barrier);
+        // Restore forward bindings for sky and alpha blending.
+        cmd_->SetGraphicsRootSignature(rootSig_.Get());
+        bindCommon();
+        cmd_->SetGraphicsRootDescriptorTable(5, shadowGpu);
+        cmd_->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
+    }
+
+    // Fill only uncovered pixels before transparent blending. No depth writes.
+    if (directionalLight_.atmosphereEnabled && !(solidAngle_.enabled && (solidAngle_.debugMode != 0))) {
+        cmd_->SetPipelineState(psoSky_.Get());
+        cmd_->DrawInstanced(3, 1, 0, 0);
     }
 
     // BLEND last, sorted back-to-front in view space. Depth testing remains on,
@@ -1025,12 +1346,33 @@ void Renderer::Render(FXMMATRIX view, const XMFLOAT3& camPos)
             transparent.emplace_back(v.z, &d);
         }
     }
-    if (!transparent.empty()) {
+    if (!transparent.empty() && !(solidAngle_.enabled && (solidAngle_.debugMode != 0))) {
         std::stable_sort(transparent.begin(), transparent.end(),
             [](const auto& a, const auto& b) { return a.first > b.first; });
         cmd_->SetPipelineState(psoBlend_.Get());
         for (const auto& item : transparent) drawOne(*item.second, 0);
     }
+
+    // Resolve scene-linear HDR after transparent blending. The sRGB RTV encodes once.
+    D3D12_RESOURCE_BARRIER postBarriers[] = {
+        Transition(hdrScene_.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+        Transition(backBuffers_[bb].Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET)
+    };
+    cmd_->ResourceBarrier(2, postBarriers);
+    rtv = rtvHeap_->GetCPUDescriptorHandleForHeapStart();
+    rtv.ptr += SIZE_T(bb) * rtvInc_;
+    cmd_->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+    cmd_->SetGraphicsRootSignature(tonemapRoot_.Get());
+    cmd_->SetPipelineState(tonemapPSO_.Get());
+    auto hdrGpu = srvHeap_->GetGPUDescriptorHandleForHeapStart();
+    hdrGpu.ptr += UINT64(kHdrSlot) * srvInc_;
+    cmd_->SetGraphicsRootDescriptorTable(0, hdrGpu);
+    const bool aoDebug = solidAngle_.enabled && (solidAngle_.debugMode != 0);
+    const float postConstants[] = {float(acesEnabled_ && !aoDebug), aoDebug ? 0.0f : exposureEV_};
+    cmd_->SetGraphicsRoot32BitConstants(1, 2, postConstants, 0);
+    cmd_->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    cmd_->DrawInstanced(3, 1, 0, 0);
+
 
     // UI pass: drawn on top, into the UNORM view of the same back buffer, no depth.
     if (imguiReady_ && uiBegun_) {
